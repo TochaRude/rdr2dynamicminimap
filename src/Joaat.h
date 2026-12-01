@@ -51,30 +51,3 @@ inline bool IsPeacefulUtilityWeapon(uint32_t weaponHash) noexcept
         return false;
     }
 }
-
-inline bool IsKnownPredatorModel(uint32_t modelHash) noexcept
-{
-    switch (modelHash)
-    {
-    case Joaat("A_C_Snake_01"):
-    case Joaat("A_C_SnakeBlackTailRattle_01"):
-    case Joaat("A_C_SnakeFerDeLance_01"):
-    case Joaat("A_C_SnakeRedBoa_01"):
-    case Joaat("A_C_SnakeRedBoa10ft_01"):
-    case Joaat("A_C_SnakeWater_01"):
-    case Joaat("A_C_Wolf"):
-    case Joaat("A_C_Wolf_01"):
-    case Joaat("A_C_Wolf_Medium"):
-    case Joaat("A_C_Wolf_Small"):
-    case Joaat("A_C_Cougar_01"):
-    case Joaat("A_C_Panther_01"):
-    case Joaat("A_C_Bear_01"):
-    case Joaat("A_C_BearBlack_01"):
-    case Joaat("A_C_Alligator_01"):
-    case Joaat("A_C_Alligator_02"):
-    case Joaat("A_C_Alligator_03"):
-        return true;
-    default:
-        return false;
-    }
-}

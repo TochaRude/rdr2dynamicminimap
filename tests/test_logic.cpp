@@ -382,31 +382,28 @@ void TestNearbyEnemiesAndRandomEncounters()
     auto res = EvaluateNearbyPeds({hostileHuman}, cfg);
     assert(res.nearbyEnemy && !res.randomEncounter);
 
-    // 2. Hostile predator, unblipped snake within 30m, blipped threat animal, and horse/companion filtering
-    NearbyPedSample hostileWolf;
-    hostileWolf.handle = 202;
-    hostileWolf.isHuman = false;
-    hostileWolf.relationship = 5;
-    hostileWolf.hasBlip = false;
-    hostileWolf.distanceM = 25.0f;
-    res = EvaluateNearbyPeds({hostileWolf}, cfg);
-    assert(res.nearbyEnemy && !res.randomEncounter);
-
-    NearbyPedSample closeSnake;
-    closeSnake.handle = 208;
-    closeSnake.isHuman = false;
-    closeSnake.isPredatorModel = true;
-    closeSnake.relationship = 3;
-    closeSnake.hasBlip = false;
-    closeSnake.distanceM = 20.0f;
-    res = EvaluateNearbyPeds({closeSnake}, cfg);
-    assert(res.nearbyEnemy && !res.randomEncounter);
-
-    NearbyPedSample farSnake = closeSnake;
-    farSnake.handle = 209;
-    farSnake.distanceM = 45.0f;
-    res = EvaluateNearbyPeds({farSnake}, cfg);
+    // 2. Unblipped animal not in combat -> ignored; animal in combat or with threat blip -> nearbyEnemy; horse/companion -> ignored
+    NearbyPedSample unblippedPredator;
+    unblippedPredator.handle = 202;
+    unblippedPredator.isHuman = false;
+    unblippedPredator.relationship = 5;
+    unblippedPredator.hasBlip = false;
+    unblippedPredator.inCombatWithPlayer = false;
+    unblippedPredator.distanceM = 20.0f;
+    res = EvaluateNearbyPeds({unblippedPredator}, cfg);
     assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    NearbyPedSample unblippedNeutralAnimal = unblippedPredator;
+    unblippedNeutralAnimal.handle = 208;
+    unblippedNeutralAnimal.relationship = 3;
+    res = EvaluateNearbyPeds({unblippedNeutralAnimal}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    NearbyPedSample combatAnimal = unblippedPredator;
+    combatAnimal.handle = 209;
+    combatAnimal.inCombatWithPlayer = true;
+    res = EvaluateNearbyPeds({combatAnimal}, cfg);
+    assert(res.nearbyEnemy && !res.randomEncounter);
 
     NearbyPedSample blippedPredator;
     blippedPredator.handle = 210;
@@ -435,10 +432,6 @@ void TestNearbyEnemiesAndRandomEncounters()
     companionAnimal.distanceM = 10.0f;
     res = EvaluateNearbyPeds({companionAnimal}, cfg);
     assert(!res.nearbyEnemy && !res.randomEncounter);
-
-    assert(IsKnownPredatorModel(Joaat("A_C_Snake_01")));
-    assert(IsKnownPredatorModel(Joaat("A_C_SnakeBlackTailRattle_01")));
-    assert(!IsKnownPredatorModel(Joaat("A_C_Deer_01")));
 
     // 3. Dead or out-of-range enemies -> ignored
     NearbyPedSample deadEnemy = hostileHuman;

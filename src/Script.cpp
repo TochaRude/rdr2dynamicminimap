@@ -216,7 +216,6 @@ void ScanWorldPeds(
                 {
                     const Hash modelHash = RdrNatives::ENTITY::GetEntityModel(other);
                     sample.isHorse = RdrNatives::PED::IsThisModelAHorse(modelHash);
-                    sample.isPredatorModel = !sample.isHorse && IsKnownPredatorModel(modelHash);
                 }
                 const Blip blip = RdrNatives::MAP::GetBlipFromEntity(other);
                 sample.hasBlip = (blip != 0) && RdrNatives::MAP::DoesBlipExist(blip);

@@ -45,12 +45,11 @@ WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, c
         const bool blippedThreatAnimal =
             !p.isHuman && !p.isHorse && p.hasBlip &&
             p.relationship != 0 && p.relationship != 1;
-        const bool hostilePed =
-            !p.isHorse && (p.relationship == 5 || p.inCombatWithPlayer);
-        const bool nearbyPredator =
-            !p.isHuman && !p.isHorse && p.isPredatorModel &&
-            p.distanceM <= std::min(config.enemyDetectionRadiusM, 30.0f);
-        const bool isEnemy = hostileWithBlip || blippedThreatAnimal || hostilePed || nearbyPredator;
+        const bool hostileHuman =
+            p.isHuman && (p.relationship == 5 || p.inCombatWithPlayer);
+        const bool animalInCombat =
+            !p.isHuman && !p.isHorse && p.inCombatWithPlayer;
+        const bool isEnemy = hostileWithBlip || blippedThreatAnimal || hostileHuman || animalInCombat;
 
         if (config.showOnNearbyEnemies && isEnemy && p.distanceM <= config.enemyDetectionRadiusM)
         {

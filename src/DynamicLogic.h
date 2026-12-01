@@ -91,6 +91,8 @@ struct NearbyPedSample
     int handle = 0;
     bool isDead = false;
     bool isHuman = false;
+    bool isHorse = false;
+    bool isPredatorModel = false;
     bool isPlayer = false;
     bool isPlayerMount = false;
     bool hasBlip = false;

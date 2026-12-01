@@ -212,10 +212,27 @@ void ScanWorldPeds(
                 sample.isHuman = isHuman;
                 sample.isPlayer = false;
                 sample.isPlayerMount = false;
+                if (!isHuman)
+                {
+                    const Hash modelHash = RdrNatives::ENTITY::GetEntityModel(other);
+                    sample.isHorse = RdrNatives::PED::IsThisModelAHorse(modelHash);
+                    sample.isPredatorModel = !sample.isHorse && IsKnownPredatorModel(modelHash);
+                }
                 const Blip blip = RdrNatives::MAP::GetBlipFromEntity(other);
                 sample.hasBlip = (blip != 0) && RdrNatives::MAP::DoesBlipExist(blip);
-                sample.relationship = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerPed);
-                sample.inCombatWithPlayer = RdrNatives::PED::IsPedInCombat(other, playerPed);
+                int rel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerPed);
+                bool inCombat = RdrNatives::PED::IsPedInCombat(other, playerPed);
+                if (playerMount != 0)
+                {
+                    const int mountRel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerMount);
+                    if (mountRel == 5 || (mountRel == 4 && rel != 5))
+                    {
+                        rel = mountRel;
+                    }
+                    inCombat = inCombat || RdrNatives::PED::IsPedInCombat(other, playerMount);
+                }
+                sample.relationship = rel;
+                sample.inCombatWithPlayer = inCombat;
                 sample.distanceM = distanceM;
                 nearbySamples.push_back(sample);
             }

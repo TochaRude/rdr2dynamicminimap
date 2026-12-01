@@ -34,12 +34,14 @@ inline ScrVector3 GetEntityCoords(Entity entity, bool alive, bool realCoords)
 {
     return Invoke<ScrVector3>(0xA86D5F069399F44DULL, entity, alive, realCoords);
 }
+inline Hash GetEntityModel(Entity entity) { return Invoke<Hash>(0xDA76A9F39210D365ULL, entity); }
 } // namespace ENTITY
 
 namespace PED
 {
 inline bool IsPedHuman(Ped ped) { return Invoke<bool>(0xB980061DA992779DULL, ped); }
 inline bool IsPedAPlayer(Ped ped) { return Invoke<bool>(0x12534C348C6CB68BULL, ped); }
+inline bool IsThisModelAHorse(Hash modelHash) { return Invoke<bool>(0x772A1969F649E902ULL, modelHash); }
 inline int GetRelationshipBetweenPeds(Ped ped1, Ped ped2) { return Invoke<int>(0xEBA5AD3A0EAF7121ULL, ped1, ped2); }
 inline Ped GetLastMount(Ped ped) { return Invoke<Ped>(0x4C8B59171957BCF7ULL, ped); }
 inline Entity GetPedSourceOfDeath(Ped ped) { return Invoke<Entity>(0x93C8B64DEB84728CULL, ped); }

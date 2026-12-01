@@ -1,0 +1,12 @@
+LIBRARY ScriptHookRDR2.dll
+EXPORTS
+    ?scriptRegister@@YAXPEAUHINSTANCE__@@P6AXXZ@Z
+    ?scriptRegisterAdditionalThread@@YAXPEAUHINSTANCE__@@P6AXXZ@Z
+    ?scriptUnregister@@YAXPEAUHINSTANCE__@@@Z
+    ?scriptWait@@YAXK@Z
+    ?nativeInit@@YAX_K@Z
+    ?nativePush64@@YAX_K@Z
+    ?nativeCall@@YAPEA_KXZ
+    ?keyboardHandlerRegister@@YAXP6AXKGEHHHH@Z@Z
+    ?keyboardHandlerUnregister@@YAXP6AXKGEHHHH@Z@Z
+    ?getGlobalPtr@@YAPEA_KH@Z

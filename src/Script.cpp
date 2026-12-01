@@ -1,0 +1,555 @@
+#include "Script.h"
+
+#include "Config.h"
+#include "DynamicLogic.h"
+#include "Joaat.h"
+#include "Natives.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace
+{
+using WorldGetAllPedsFn = int(*)(int* arr, int arrSize);
+
+std::filesystem::path g_moduleDir;
+std::atomic<bool> g_toggleModeRequested{false};
+std::atomic<bool> g_reloadConfigRequested{false};
+std::atomic<uint32_t> g_toggleVk{0x78}; // VK_F9
+std::atomic<uint32_t> g_reloadVk{0x79}; // VK_F10
+
+void LogMessage(const ModConfig& cfg, const std::string& msg)
+{
+    if (!cfg.enableLogging || g_moduleDir.empty())
+    {
+        return;
+    }
+
+    std::ofstream out(g_moduleDir / "DynamicMinimap.log", std::ios::app);
+    if (out.is_open())
+    {
+        out << "[" << GetTickCount64() << "] " << msg << "\n";
+    }
+}
+
+std::string FormatSnapshotSummary(const GameSnapshot& s)
+{
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "combat=" << s.inCombat
+        << " melee=" << s.inMeleeCombat
+        << " shoot=" << s.isShooting
+        << " aim=" << s.isAiming
+        << " wanted=" << s.wantedLevel
+        << " reveal=" << s.revealHudPressed
+        << " wheel=" << s.weaponWheelPressed
+        << " deadEye=" << s.inDeadEye
+        << " eagleEye=" << s.inEagleEye
+        << " sprint=" << s.isSprinting
+        << " speed=" << s.movementSpeedMps
+        << " mount=" << s.isOnMount
+        << " veh=" << s.isInVehicle
+        << " armed=" << s.isArmed
+        << " w0=0x" << std::hex << s.mainHandWeapon
+        << " w1=0x" << s.offHandWeapon << std::dec
+        << " hp=" << s.health
+        << " cores=(" << s.healthCore << "," << s.staminaCore << "," << s.deadEyeCore << ")"
+        << " stam=" << s.staminaRatio
+        << " wp=" << s.waypointActive
+        << " whistle=" << s.horseWhistlePressed
+        << " animalKill=" << s.animalKilled
+        << " enemy=" << s.nearbyEnemyDetected
+        << " encounter=" << s.randomEncounterDetected
+        << " gpsRoute=" << s.gpsRouteActive
+        << " obj=0x" << std::hex << s.missionObjectiveHash << std::dec;
+    return oss.str();
+}
+
+WorldGetAllPedsFn ResolveWorldGetAllPeds() noexcept
+{
+    HMODULE shMod = GetModuleHandleA("ScriptHookRDR2.dll");
+    if (shMod == nullptr)
+    {
+        return nullptr;
+    }
+    const FARPROC proc = GetProcAddress(shMod, "?worldGetAllPeds@@YAHPEAHH@Z");
+    return reinterpret_cast<WorldGetAllPedsFn>(reinterpret_cast<void*>(proc));
+}
+
+float DistanceBetween(const ScrVector3& a, const ScrVector3& b) noexcept
+{
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+struct WorldScanState
+{
+    AnimalKillTracker animalTracker;
+    uint64_t lastScanMs = 0;
+    bool cachedNearbyEnemy = false;
+    bool cachedRandomEncounter = false;
+
+    void Reset() noexcept
+    {
+        animalTracker.Reset();
+        lastScanMs = 0;
+        cachedNearbyEnemy = false;
+        cachedRandomEncounter = false;
+    }
+};
+
+void ScanWorldPeds(
+    Player player,
+    Ped playerPed,
+    bool isOnMount,
+    bool isInVehicle,
+    uint64_t nowMs,
+    const ModConfig& config,
+    WorldGetAllPedsFn worldGetAllPedsFn,
+    WorldScanState& state,
+    bool& outAnimalKilled)
+{
+    outAnimalKilled = false;
+
+    const bool needAnimalScan = config.showOnAnimalKilled;
+    const bool needNearbyScan = config.showOnNearbyEnemies || config.showOnRandomEncounters;
+
+    if (!needNearbyScan)
+    {
+        state.cachedNearbyEnemy = false;
+        state.cachedRandomEncounter = false;
+    }
+
+    if ((!needAnimalScan && !needNearbyScan) || worldGetAllPedsFn == nullptr)
+    {
+        return;
+    }
+    if (state.lastScanMs != 0 && (nowMs - state.lastScanMs) < 250)
+    {
+        return;
+    }
+    state.lastScanMs = nowMs;
+
+    constexpr int kMaxPeds = 256;
+    std::vector<int> pedPool(kMaxPeds, 0);
+    const int count = worldGetAllPedsFn(pedPool.data(), kMaxPeds);
+    if (count <= 0)
+    {
+        if (needAnimalScan)
+        {
+            outAnimalKilled = state.animalTracker.Update({}, config.animalKillNearbyRadiusM);
+        }
+        state.cachedNearbyEnemy = false;
+        state.cachedRandomEncounter = false;
+        return;
+    }
+
+    const ScrVector3 playerCoords = RdrNatives::ENTITY::GetEntityCoords(playerPed, true, true);
+    const Ped playerMount = isOnMount ? RdrNatives::PED::GetMount(playerPed) : 0;
+    const Ped ownedMount = RdrNatives::PLAYER::GetMountOwnedByPlayer(player);
+    const Ped lastMount = RdrNatives::PED::GetLastMount(playerPed);
+    const Vehicle playerVehicle = isInVehicle ? RdrNatives::PED::GetVehiclePedIsIn(playerPed, false) : 0;
+    const float maxNearbyRadius = std::max(config.enemyDetectionRadiusM, config.randomEncounterRadiusM);
+
+    std::vector<AnimalSample> animalSamples;
+    std::vector<NearbyPedSample> nearbySamples;
+    if (needAnimalScan) animalSamples.reserve(static_cast<size_t>(count));
+    if (needNearbyScan) nearbySamples.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count && i < kMaxPeds; ++i)
+    {
+        const Ped other = pedPool[static_cast<size_t>(i)];
+        if (other == 0 || other == playerPed || !RdrNatives::ENTITY::DoesEntityExist(other))
+        {
+            continue;
+        }
+
+        const bool isHuman = RdrNatives::PED::IsPedHuman(other);
+        const bool isDead = RdrNatives::ENTITY::IsEntityDead(other);
+        const ScrVector3 coords = RdrNatives::ENTITY::GetEntityCoords(other, !isDead, true);
+        const float distanceM = DistanceBetween(playerCoords, coords);
+
+        if (needAnimalScan && !isHuman && other != playerMount)
+        {
+            AnimalSample sample;
+            sample.handle = other;
+            sample.isDead = isDead;
+            sample.distanceM = distanceM;
+            if (isDead)
+            {
+                const Entity killer = RdrNatives::PED::GetPedSourceOfDeath(other);
+                sample.killedByPlayer =
+                    (killer == playerPed) ||
+                    (playerMount != 0 && killer == playerMount) ||
+                    (playerVehicle != 0 && killer == playerVehicle);
+            }
+            animalSamples.push_back(sample);
+        }
+
+        if (needNearbyScan && !isDead && distanceM <= maxNearbyRadius)
+        {
+            const bool isPlayerMount =
+                (other == playerMount) ||
+                (ownedMount != 0 && other == ownedMount) ||
+                (lastMount != 0 && other == lastMount);
+            const bool isPlayer = RdrNatives::PED::IsPedAPlayer(other);
+
+            if (!isPlayer && !isPlayerMount)
+            {
+                NearbyPedSample sample;
+                sample.handle = other;
+                sample.isDead = false;
+                sample.isHuman = isHuman;
+                sample.isPlayer = false;
+                sample.isPlayerMount = false;
+                const Blip blip = RdrNatives::MAP::GetBlipFromEntity(other);
+                sample.hasBlip = (blip != 0) && RdrNatives::MAP::DoesBlipExist(blip);
+                sample.relationship = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerPed);
+                sample.inCombatWithPlayer = RdrNatives::PED::IsPedInCombat(other, playerPed);
+                sample.distanceM = distanceM;
+                nearbySamples.push_back(sample);
+            }
+        }
+    }
+
+    if (needAnimalScan)
+    {
+        outAnimalKilled = state.animalTracker.Update(animalSamples, config.animalKillNearbyRadiusM);
+    }
+
+    if (needNearbyScan)
+    {
+        const WorldThreatResult threat = EvaluateNearbyPeds(nearbySamples, config);
+        state.cachedNearbyEnemy = threat.nearbyEnemy;
+        state.cachedRandomEncounter = threat.randomEncounter;
+    }
+}
+
+bool IsControlDown(uint32_t controlHash)
+{
+    return RdrNatives::PAD::IsControlPressed(0, controlHash) ||
+           RdrNatives::PAD::IsDisabledControlPressed(0, controlHash);
+}
+
+uint32_t ReadWeaponAtAttachPoint(Ped ped, int attachPoint)
+{
+    ScrOutValue<Hash> outHash;
+    if (RdrNatives::WEAPON::GetCurrentPedWeapon(ped, outHash.Ptr(), false, attachPoint, true))
+    {
+        return outHash.Value();
+    }
+    return 0u;
+}
+
+float ComputeStaminaRatio(Ped ped)
+{
+    const float maxStamina = RdrNatives::PED::GetPedMaxStamina(ped);
+    if (maxStamina <= 0.0f)
+    {
+        return 1.0f;
+    }
+    const float currentStamina = RdrNatives::PED::GetPedStamina(ped);
+    if (currentStamina < 0.0f)
+    {
+        return 1.0f;
+    }
+    const float ratio = currentStamina / maxStamina;
+    if (ratio > 1.0f) return 1.0f;
+    return ratio;
+}
+
+GameSnapshot CaptureSnapshot(
+    const ModConfig& config,
+    WorldGetAllPedsFn worldGetAllPedsFn,
+    WorldScanState& scanState)
+{
+    GameSnapshot snap;
+    snap.timestampMs = GetTickCount64();
+
+    const Player player = RdrNatives::PLAYER::PlayerId();
+    const Ped ped = RdrNatives::PLAYER::PlayerPedId();
+
+    snap.playerExists = RdrNatives::ENTITY::DoesEntityExist(ped);
+    if (!snap.playerExists)
+    {
+        scanState.Reset();
+        return snap;
+    }
+
+    snap.playerDead = RdrNatives::ENTITY::IsEntityDead(ped);
+    snap.playerControlOn = RdrNatives::PLAYER::IsPlayerControlOn(player);
+    snap.pauseMenuActive = RdrNatives::HUD::IsPauseMenuActive();
+    snap.gameplayCamRendering = RdrNatives::CAM::IsGameplayCamRendering();
+    snap.cinematicCamRendering = RdrNatives::CAM::IsCinematicCamRendering();
+    snap.screenFadedOut = RdrNatives::CAM::IsScreenFadedOut();
+
+    if (snap.playerDead || snap.screenFadedOut)
+    {
+        scanState.Reset();
+        return snap;
+    }
+
+    if (snap.pauseMenuActive || snap.cinematicCamRendering ||
+        !snap.gameplayCamRendering || !snap.playerControlOn)
+    {
+        return snap;
+    }
+
+    snap.revealHudPressed =
+        IsControlDown(RdrNatives::INPUT_REVEAL_HUD) ||
+        IsControlDown(RdrNatives::INPUT_SELECT_RADAR_MODE);
+    snap.weaponWheelPressed = IsControlDown(RdrNatives::INPUT_OPEN_WHEEL_MENU);
+    snap.horseWhistlePressed =
+        IsControlDown(RdrNatives::INPUT_WHISTLE) ||
+        IsControlDown(RdrNatives::INPUT_WHISTLE_HORSEBACK);
+
+    snap.inCombat = RdrNatives::PED::IsPedInCombat(ped, 0);
+    snap.inMeleeCombat = RdrNatives::PED::IsPedInMeleeCombat(ped);
+    snap.isShooting = RdrNatives::PED::IsPedShooting(ped);
+    snap.isAiming =
+        RdrNatives::PLAYER::IsPlayerFreeAiming(player) ||
+        RdrNatives::PLAYER::IsPlayerTargettingAnything(player);
+    snap.wantedLevel = RdrNatives::PLAYER::GetPlayerWantedLevel(player);
+
+    snap.isArmed = RdrNatives::WEAPON::IsPedArmed(ped, 7);
+    if (snap.isArmed)
+    {
+        snap.mainHandWeapon = ReadWeaponAtAttachPoint(ped, 0);
+        snap.offHandWeapon = ReadWeaponAtAttachPoint(ped, 1);
+    }
+
+    snap.inDeadEye = RdrNatives::PLAYER::IsSpecialAbilityActive(player);
+    snap.inEagleEye = RdrNatives::PLAYER::IsSecondarySpecialAbilityActive(player);
+
+    snap.health = RdrNatives::ENTITY::GetEntityHealth(ped);
+    snap.healthCore = RdrNatives::ATTRIBUTE::GetAttributeCoreValue(ped, 0);
+    snap.staminaCore = RdrNatives::ATTRIBUTE::GetAttributeCoreValue(ped, 1);
+    snap.deadEyeCore = RdrNatives::ATTRIBUTE::GetAttributeCoreValue(ped, 2);
+    snap.staminaRatio = ComputeStaminaRatio(ped);
+
+    snap.isRagdoll = RdrNatives::PED::IsPedRagdoll(ped);
+    snap.isBeingJacked = RdrNatives::PED::IsPedBeingJacked(ped);
+    snap.isSprinting = RdrNatives::PED::IsPedSprinting(ped);
+
+    snap.isOnMount = RdrNatives::PED::IsPedOnMount(ped);
+    snap.isInVehicle = RdrNatives::PED::IsPedInAnyVehicle(ped, false);
+    snap.movementSpeedMps = RdrNatives::ENTITY::GetEntitySpeed(ped);
+
+    if (snap.isOnMount)
+    {
+        const Ped mount = RdrNatives::PED::GetMount(ped);
+        if (mount != 0 && RdrNatives::ENTITY::DoesEntityExist(mount) && !RdrNatives::ENTITY::IsEntityDead(mount))
+        {
+            snap.mountHealthCore = RdrNatives::ATTRIBUTE::GetAttributeCoreValue(mount, 0);
+            snap.mountStaminaCore = RdrNatives::ATTRIBUTE::GetAttributeCoreValue(mount, 1);
+            snap.mountStaminaRatio = ComputeStaminaRatio(mount);
+            const float mountSpeed = RdrNatives::ENTITY::GetEntitySpeed(mount);
+            if (mountSpeed > snap.movementSpeedMps)
+            {
+                snap.movementSpeedMps = mountSpeed;
+            }
+        }
+    }
+
+    snap.waypointActive = RdrNatives::MAP::IsWaypointActive();
+    snap.gpsRouteActive =
+        RdrNatives::PATHFIND::GetGpsBlipRouteFound() &&
+        (RdrNatives::PATHFIND::GetGpsBlipRouteLength() > 0);
+    if (config.showOnMissionObjective)
+    {
+        const char* rawObjective = RdrNatives::UILOG::GetCachedObjective();
+        if (rawObjective != nullptr && rawObjective[0] != '\0')
+        {
+            size_t len = 0;
+            while (len < 256 && rawObjective[len] != '\0')
+            {
+                ++len;
+            }
+            snap.missionObjectiveHash = Joaat(std::string_view(rawObjective, len));
+        }
+    }
+    snap.inMission = RdrNatives::MISC::GetMissionFlag();
+    ScanWorldPeds(
+        player,
+        ped,
+        snap.isOnMount,
+        snap.isInVehicle,
+        snap.timestampMs,
+        config,
+        worldGetAllPedsFn,
+        scanState,
+        snap.animalKilled);
+    snap.nearbyEnemyDetected = scanState.cachedNearbyEnemy;
+    snap.randomEncounterDetected = scanState.cachedRandomEncounter;
+
+    return snap;
+}
+} // namespace
+
+void SetModModuleHandle(HMODULE module) noexcept
+{
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(module, buffer, MAX_PATH);
+    if (len > 0 && len < MAX_PATH)
+    {
+        g_moduleDir = std::filesystem::path(buffer).parent_path();
+    }
+}
+
+void OnKeyboardMessage(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExtended*/, BOOL /*isWithAlt*/, BOOL wasDownBefore, BOOL isUpNow)
+{
+    if (wasDownBefore || isUpNow)
+    {
+        return;
+    }
+
+    const uint32_t toggleVk = g_toggleVk.load(std::memory_order_relaxed);
+    const uint32_t reloadVk = g_reloadConfigRequested.load(std::memory_order_relaxed) ? 0u : g_reloadVk.load(std::memory_order_relaxed);
+
+    if (toggleVk != 0 && key == toggleVk)
+    {
+        g_toggleModeRequested.store(true, std::memory_order_release);
+    }
+    if (reloadVk != 0 && key == reloadVk)
+    {
+        g_reloadConfigRequested.store(true, std::memory_order_release);
+    }
+}
+
+void ScriptMain()
+{
+    const std::filesystem::path configPath = g_moduleDir / "DynamicMinimap.ini";
+    ModConfig config = LoadConfigFromFile(configPath);
+    g_toggleVk.store(config.toggleModeKey, std::memory_order_relaxed);
+    g_reloadVk.store(config.reloadConfigKey, std::memory_order_relaxed);
+
+    DynamicMinimapController controller(config.initialMode);
+    const WorldGetAllPedsFn worldGetAllPedsFn = ResolveWorldGetAllPeds();
+    WorldScanState scanState;
+
+    LogMessage(config, std::string("Initialized DynamicMinimap in mode: ") + ModeToString(controller.GetMode()));
+    if (worldGetAllPedsFn == nullptr)
+    {
+        LogMessage(config, "Warning: worldGetAllPeds export not found in ScriptHookRDR2.dll; world ped triggers disabled.");
+    }
+
+    enum class AppliedRadarState
+    {
+        Unknown,
+        Shown,
+        Hidden
+    };
+
+    AppliedRadarState appliedState = AppliedRadarState::Unknown;
+    uint64_t lastHiddenVerifyMs = 0;
+    bool combatZoomApplied = false;
+    const char* lastLoggedReason = "";
+    uint64_t lastTriggerLogMs = 0;
+
+    while (true)
+    {
+        if (g_reloadConfigRequested.exchange(false, std::memory_order_acq_rel))
+        {
+            config = LoadConfigFromFile(configPath);
+            g_toggleVk.store(config.toggleModeKey, std::memory_order_relaxed);
+            g_reloadVk.store(config.reloadConfigKey, std::memory_order_relaxed);
+            controller.ForceRevealFor(GetTickCount64(), 2000);
+            scanState.Reset();
+            appliedState = AppliedRadarState::Unknown;
+            lastLoggedReason = "";
+            LogMessage(config, "Reloaded DynamicMinimap.ini");
+        }
+
+        if (g_toggleModeRequested.exchange(false, std::memory_order_acq_rel))
+        {
+            const ModMode newMode = controller.CycleMode();
+            if (newMode == ModMode::Dynamic || newMode == ModMode::AlwaysOn)
+            {
+                controller.ForceRevealFor(GetTickCount64(), 2000);
+            }
+            appliedState = AppliedRadarState::Unknown;
+            lastLoggedReason = "";
+            LogMessage(config, std::string("Switched mode to: ") + ModeToString(newMode));
+        }
+
+        const GameSnapshot snapshot = CaptureSnapshot(config, worldGetAllPedsFn, scanState);
+        const RadarEvaluation eval = controller.Evaluate(snapshot, config);
+
+        if (eval.action == RadarDecisionAction::ShowRadar)
+        {
+            if (appliedState != AppliedRadarState::Shown)
+            {
+                RdrNatives::MAP::DisplayRadar(true);
+                appliedState = AppliedRadarState::Shown;
+                LogMessage(config, std::string("State -> Shown (") + eval.reason + ") | " + FormatSnapshotSummary(snapshot));
+                lastLoggedReason = eval.reason;
+                lastTriggerLogMs = snapshot.timestampMs;
+            }
+            else if (config.enableLogging && std::strcmp(eval.reason, "Linger") != 0)
+            {
+                const bool reasonChanged = std::strcmp(lastLoggedReason, eval.reason) != 0;
+                const bool periodicDue = (snapshot.timestampMs - lastTriggerLogMs >= 3000);
+                if (reasonChanged || periodicDue)
+                {
+                    LogMessage(config, std::string("Active trigger: ") + eval.reason + " | " + FormatSnapshotSummary(snapshot));
+                    lastLoggedReason = eval.reason;
+                    lastTriggerLogMs = snapshot.timestampMs;
+                }
+            }
+        }
+        else if (eval.action == RadarDecisionAction::HideRadar)
+        {
+            const bool wasDifferentState = (appliedState != AppliedRadarState::Hidden);
+            const bool shouldVerifyHidden =
+                wasDifferentState ||
+                (snapshot.timestampMs - lastHiddenVerifyMs >= 1000 && !RdrNatives::MAP::IsRadarHidden());
+
+            if (shouldVerifyHidden)
+            {
+                RdrNatives::MAP::DisplayRadar(false);
+                appliedState = AppliedRadarState::Hidden;
+                lastHiddenVerifyMs = snapshot.timestampMs;
+                if (wasDifferentState)
+                {
+                    LogMessage(config, std::string("State -> Hidden (") + eval.reason + ")");
+                    lastLoggedReason = eval.reason;
+                }
+            }
+        }
+        else
+        {
+            if (appliedState != AppliedRadarState::Unknown || std::strcmp(lastLoggedReason, eval.reason) != 0)
+            {
+                LogMessage(config, std::string("State -> Yield (") + eval.reason + ")");
+                lastLoggedReason = eval.reason;
+            }
+            appliedState = AppliedRadarState::Unknown;
+        }
+
+        if (config.combatRadarZoom > 0)
+        {
+            if (eval.inCombatContext && eval.action == RadarDecisionAction::ShowRadar)
+            {
+                RdrNatives::MAP::SetRadarZoom(config.combatRadarZoom);
+                combatZoomApplied = true;
+            }
+            else if (combatZoomApplied)
+            {
+                RdrNatives::MAP::SetRadarZoom(0);
+                combatZoomApplied = false;
+            }
+        }
+
+        WAIT(0);
+    }
+}

@@ -326,6 +326,9 @@ ModConfig LoadConfigFromStream(std::istream& input)
             else if (key == "showbrieflyonwaypointset") cfg.showBrieflyOnWaypointSet = ParseBool(val, cfg.showBrieflyOnWaypointSet);
             else if (key == "alwaysshowwithwaypoint") cfg.alwaysShowWithWaypoint = ParseBool(val, cfg.alwaysShowWithWaypoint);
             else if (key == "showonmissionroute") cfg.showOnMissionRoute = ParseBool(val, cfg.showOnMissionRoute);
+            else if (key == "showonroutejunctions") cfg.showOnRouteJunctions = ParseBool(val, cfg.showOnRouteJunctions);
+            else if (key == "routejunctionlookaheadm") cfg.routeJunctionLookaheadM = ParseFloat(val, cfg.routeJunctionLookaheadM, 10.0f, 100.0f);
+            else if (key == "routejunctionangledeg") cfg.routeJunctionAngleDeg = ParseFloat(val, cfg.routeJunctionAngleDeg, 15.0f, 85.0f);
             else if (key == "showonmissionobjective") cfg.showOnMissionObjective = ParseBool(val, cfg.showOnMissionObjective);
             else if (key == "missionobjectivedurationms") cfg.missionObjectiveDurationMs = ParseUint64(val, cfg.missionObjectiveDurationMs, 0, 600000);
             else if (key == "alwaysshowinmission") cfg.alwaysShowInMission = ParseBool(val, cfg.alwaysShowInMission);

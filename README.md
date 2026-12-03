@@ -12,7 +12,8 @@ A lightweight **ScriptHookRDR2** (`.asi`) mod that makes the *Red Dead Redemptio
 - **Core & Stamina Synchronization:** Reveals on health damage, ragdolling/being thrown, noticeable player or horse core drops (`CoreDropThreshold`), critically low cores (`CriticalCoreThreshold`), low stamina rings (`LowStaminaRatio`), sprinting on foot, and fast galloping/driving (`FastGallopSpeedMps`).
 - **Navigation, Horse Whistle & Missions:**
   - Brief reveal on mounting/dismounting (`ShowBrieflyOnMountChange`) and when whistling for your horse (`ShowOnHorseWhistle`, `H` / `D-Pad Up`).
-  - Stays visible while a map waypoint (`AlwaysShowWithWaypoint`) or a yellow mission GPS route (`ShowOnMissionRoute`) is active, and flashes briefly when a new mission objective appears (`ShowOnMissionObjective`).
+  - **Route Junction Mode (`ShowOnRouteJunctions`):** For both red map waypoints and yellow mission routes, briefly reveals the minimap at route start, automatically shows it when approaching road junctions or forks ahead (`RouteJunctionLookaheadM`, `RouteJunctionAngleDeg`), and flashes near arrival — hiding on straight stretches. Disable `ShowOnRouteJunctions` to keep the minimap permanently visible via `AlwaysShowWithWaypoint` / `ShowOnMissionRoute`.
+  - Flashes briefly when a new mission objective appears (`ShowOnMissionObjective`).
 - **Animal Killed / Roadkill Detection:** Reveals briefly whenever you hunt an animal or accidentally run over one nearby (`ShowOnAnimalKilled`).
 - **Cutscene & Menu Safe:** Automatically yields during pause menus, cutscenes, cinematic cameras, screen fades, and sequences without player control.
 - **In-Game Hotkeys:**
@@ -34,7 +35,7 @@ All options are documented inside `config/DynamicMinimap.ini` and can be reloade
 - `[General]`: `InitialMode`, `LingerDurationMs`, `EventFlashDurationMs`, `CombatRadarZoom`, `EnableLogging`
 - `[Triggers]`: `ShowOnRevealHudKey`, `ShowOnWeaponWheel`, `ShowInCombat`, `ShowWhenWanted`, `ShowWhenAimingOrShooting`, `ShowWhenWeaponDrawn`, `IgnoreUtilityItems`, `ShowInDeadEye`, `ShowInEagleEye`, `ShowOnAnimalKilled`, `AnimalKillDurationMs`, `AnimalKillNearbyRadiusM`, `ShowOnNearbyEnemies`, `EnemyDetectionRadiusM`, `ShowOnRandomEncounters`, `RandomEncounterRadiusM`
 - `[CoreSync]`: `ShowOnHealthDamage`, `ShowOnRagdoll`, `ShowOnCoreDrop`, `CoreDropThreshold`, `ShowOnLowCore`, `CriticalCoreThreshold`, `ShowOnLowStamina`, `LowStaminaRatio`, `ShowOnSprinting`, `ShowOnFastGallop`, `FastGallopSpeedMps`
-- `[Navigation]`: `ShowBrieflyOnMountChange`, `AlwaysShowOnMount`, `ShowOnHorseWhistle`, `HorseWhistleDurationMs`, `ShowBrieflyOnWaypointSet`, `AlwaysShowWithWaypoint`, `ShowOnMissionRoute`, `ShowOnMissionObjective`, `MissionObjectiveDurationMs`, `AlwaysShowInMission`
+- `[Navigation]`: `ShowBrieflyOnMountChange`, `AlwaysShowOnMount`, `ShowOnHorseWhistle`, `HorseWhistleDurationMs`, `ShowBrieflyOnWaypointSet`, `AlwaysShowWithWaypoint`, `ShowOnRouteJunctions`, `RouteJunctionLookaheadM`, `RouteJunctionAngleDeg`, `ShowOnMissionRoute`, `ShowOnMissionObjective`, `MissionObjectiveDurationMs`, `AlwaysShowInMission`
 - `[Hotkeys]`: `ToggleModeKey`, `ReloadConfigKey`
 
 ## Building From Source

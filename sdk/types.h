@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstring>
 
 using Any = uint32_t;
 using uint = uint32_t;
@@ -38,6 +39,23 @@ struct ScrOutValue
 
     T Value() const noexcept
     {
-        return static_cast<T>(raw);
+        T out{};
+        std::memcpy(&out, &raw, sizeof(T));
+        return out;
+    }
+};
+
+struct ScrOutVector3
+{
+    alignas(8) float x = 0.0f;
+    uint32_t _padX = 0;
+    alignas(8) float y = 0.0f;
+    uint32_t _padY = 0;
+    alignas(8) float z = 0.0f;
+    uint32_t _padZ = 0;
+
+    ScrVector3 ToVector3() const noexcept
+    {
+        return ScrVector3{x, y, z};
     }
 };

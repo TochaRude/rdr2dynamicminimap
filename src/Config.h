@@ -37,7 +37,7 @@ struct ModConfig
     bool showOnNearbyEnemies = true;
     float enemyDetectionRadiusM = 65.0f;
     bool showOnRandomEncounters = true;
-    float randomEncounterRadiusM = 75.0f;
+    float randomEncounterRadiusM = 110.0f;
 
     // [CoreSync]
     bool showOnHealthDamage = true;
@@ -60,6 +60,9 @@ struct ModConfig
     bool showBrieflyOnWaypointSet = true;
     bool alwaysShowWithWaypoint = true;
     bool showOnMissionRoute = true;
+    bool showOnRouteJunctions = true;
+    float routeJunctionLookaheadM = 35.0f;
+    float routeJunctionAngleDeg = 50.0f;
     bool showOnMissionObjective = true;
     uint64_t missionObjectiveDurationMs = 7000;
     bool alwaysShowInMission = false;

@@ -18,7 +18,7 @@
 
 namespace
 {
-using WorldGetAllPedsFn = int(*)(int* arr, int arrSize);
+using WorldGetAllEntitiesFn = int(*)(int* arr, int arrSize);
 
 std::filesystem::path g_moduleDir;
 std::atomic<bool> g_toggleModeRequested{false};
@@ -69,11 +69,27 @@ std::string FormatSnapshotSummary(const GameSnapshot& s)
         << " enemy=" << s.nearbyEnemyDetected
         << " encounter=" << s.randomEncounterDetected
         << " gpsRoute=" << s.gpsRouteActive
+        << " junc=" << s.routeJunctionAhead
         << " obj=0x" << std::hex << s.missionObjectiveHash << std::dec;
     return oss.str();
 }
 
-WorldGetAllPedsFn ResolveWorldGetAllPeds() noexcept
+std::string FormatThreatDebug(const ThreatDebugInfo& d)
+{
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1)
+        << d.rule
+        << "(human=" << d.isHuman
+        << ",dead=" << d.isDead
+        << ",blip=" << d.hasBlip
+        << ",combat=" << d.inCombat
+        << ",alert=" << d.predatorAlerted
+        << ",rel=" << d.relationship
+        << ",dist=" << d.distanceM << "m)";
+    return oss.str();
+}
+
+WorldGetAllEntitiesFn ResolveWorldGetAllPeds() noexcept
 {
     HMODULE shMod = GetModuleHandleA("ScriptHookRDR2.dll");
     if (shMod == nullptr)
@@ -81,7 +97,18 @@ WorldGetAllPedsFn ResolveWorldGetAllPeds() noexcept
         return nullptr;
     }
     const FARPROC proc = GetProcAddress(shMod, "?worldGetAllPeds@@YAHPEAHH@Z");
-    return reinterpret_cast<WorldGetAllPedsFn>(reinterpret_cast<void*>(proc));
+    return reinterpret_cast<WorldGetAllEntitiesFn>(reinterpret_cast<void*>(proc));
+}
+
+WorldGetAllEntitiesFn ResolveWorldGetAllVehicles() noexcept
+{
+    HMODULE shMod = GetModuleHandleA("ScriptHookRDR2.dll");
+    if (shMod == nullptr)
+    {
+        return nullptr;
+    }
+    const FARPROC proc = GetProcAddress(shMod, "?worldGetAllVehicles@@YAHPEAHH@Z");
+    return reinterpret_cast<WorldGetAllEntitiesFn>(reinterpret_cast<void*>(proc));
 }
 
 float DistanceBetween(const ScrVector3& a, const ScrVector3& b) noexcept
@@ -96,15 +123,23 @@ struct WorldScanState
 {
     AnimalKillTracker animalTracker;
     uint64_t lastScanMs = 0;
+    uint64_t lastJunctionScanMs = 0;
     bool cachedNearbyEnemy = false;
     bool cachedRandomEncounter = false;
+    bool cachedRouteJunction = false;
+    ThreatDebugInfo cachedEnemyDebug;
+    ThreatDebugInfo cachedEncounterDebug;
 
     void Reset() noexcept
     {
         animalTracker.Reset();
         lastScanMs = 0;
+        lastJunctionScanMs = 0;
         cachedNearbyEnemy = false;
         cachedRandomEncounter = false;
+        cachedRouteJunction = false;
+        cachedEnemyDebug = ThreatDebugInfo{};
+        cachedEncounterDebug = ThreatDebugInfo{};
     }
 };
 
@@ -113,9 +148,11 @@ void ScanWorldPeds(
     Ped playerPed,
     bool isOnMount,
     bool isInVehicle,
+    bool inMission,
     uint64_t nowMs,
     const ModConfig& config,
-    WorldGetAllPedsFn worldGetAllPedsFn,
+    WorldGetAllEntitiesFn worldGetAllPedsFn,
+    WorldGetAllEntitiesFn worldGetAllVehiclesFn,
     WorldScanState& state,
     bool& outAnimalKilled)
 {
@@ -128,9 +165,11 @@ void ScanWorldPeds(
     {
         state.cachedNearbyEnemy = false;
         state.cachedRandomEncounter = false;
+        state.cachedEnemyDebug = ThreatDebugInfo{};
+        state.cachedEncounterDebug = ThreatDebugInfo{};
     }
 
-    if ((!needAnimalScan && !needNearbyScan) || worldGetAllPedsFn == nullptr)
+    if ((!needAnimalScan && !needNearbyScan) || (worldGetAllPedsFn == nullptr && worldGetAllVehiclesFn == nullptr))
     {
         return;
     }
@@ -140,9 +179,16 @@ void ScanWorldPeds(
     }
     state.lastScanMs = nowMs;
 
+    const ScrVector3 playerCoords = RdrNatives::ENTITY::GetEntityCoords(playerPed, true, true);
+    const Ped playerMount = isOnMount ? RdrNatives::PED::GetMount(playerPed) : 0;
+    const Ped ownedMount = RdrNatives::PLAYER::GetMountOwnedByPlayer(player);
+    const Ped lastMount = RdrNatives::PED::GetLastMount(playerPed);
+    const Vehicle playerVehicle = isInVehicle ? RdrNatives::PED::GetVehiclePedIsIn(playerPed, false) : 0;
+    const float maxNearbyRadius = std::max(config.enemyDetectionRadiusM, config.randomEncounterRadiusM);
+
     constexpr int kMaxPeds = 256;
     std::vector<int> pedPool(kMaxPeds, 0);
-    const int count = worldGetAllPedsFn(pedPool.data(), kMaxPeds);
+    const int count = (worldGetAllPedsFn != nullptr) ? worldGetAllPedsFn(pedPool.data(), kMaxPeds) : 0;
     if (count <= 0)
     {
         if (needAnimalScan)
@@ -151,103 +197,155 @@ void ScanWorldPeds(
         }
         state.cachedNearbyEnemy = false;
         state.cachedRandomEncounter = false;
-        return;
+        state.cachedEnemyDebug = ThreatDebugInfo{};
+        state.cachedEncounterDebug = ThreatDebugInfo{};
     }
-
-    const ScrVector3 playerCoords = RdrNatives::ENTITY::GetEntityCoords(playerPed, true, true);
-    const Ped playerMount = isOnMount ? RdrNatives::PED::GetMount(playerPed) : 0;
-    const Ped ownedMount = RdrNatives::PLAYER::GetMountOwnedByPlayer(player);
-    const Ped lastMount = RdrNatives::PED::GetLastMount(playerPed);
-    const Vehicle playerVehicle = isInVehicle ? RdrNatives::PED::GetVehiclePedIsIn(playerPed, false) : 0;
-    const float maxNearbyRadius = std::max(config.enemyDetectionRadiusM, config.randomEncounterRadiusM);
-
-    std::vector<AnimalSample> animalSamples;
-    std::vector<NearbyPedSample> nearbySamples;
-    if (needAnimalScan) animalSamples.reserve(static_cast<size_t>(count));
-    if (needNearbyScan) nearbySamples.reserve(static_cast<size_t>(count));
-
-    for (int i = 0; i < count && i < kMaxPeds; ++i)
+    else
     {
-        const Ped other = pedPool[static_cast<size_t>(i)];
-        if (other == 0 || other == playerPed || !RdrNatives::ENTITY::DoesEntityExist(other))
-        {
-            continue;
-        }
+        std::vector<AnimalSample> animalSamples;
+        std::vector<NearbyPedSample> nearbySamples;
+        if (needAnimalScan) animalSamples.reserve(static_cast<size_t>(count));
+        if (needNearbyScan) nearbySamples.reserve(static_cast<size_t>(count));
 
-        const bool isHuman = RdrNatives::PED::IsPedHuman(other);
-        const bool isDead = RdrNatives::ENTITY::IsEntityDead(other);
-        const ScrVector3 coords = RdrNatives::ENTITY::GetEntityCoords(other, !isDead, true);
-        const float distanceM = DistanceBetween(playerCoords, coords);
-
-        if (needAnimalScan && !isHuman && other != playerMount)
+        for (int i = 0; i < count && i < kMaxPeds; ++i)
         {
-            AnimalSample sample;
-            sample.handle = other;
-            sample.isDead = isDead;
-            sample.distanceM = distanceM;
-            if (isDead)
+            const Ped other = pedPool[static_cast<size_t>(i)];
+            if (other == 0 || other == playerPed || !RdrNatives::ENTITY::DoesEntityExist(other))
             {
-                const Entity killer = RdrNatives::PED::GetPedSourceOfDeath(other);
-                sample.killedByPlayer =
-                    (killer == playerPed) ||
-                    (playerMount != 0 && killer == playerMount) ||
-                    (playerVehicle != 0 && killer == playerVehicle);
+                continue;
             }
-            animalSamples.push_back(sample);
-        }
 
-        if (needNearbyScan && !isDead && distanceM <= maxNearbyRadius)
-        {
-            const bool isPlayerMount =
-                (other == playerMount) ||
-                (ownedMount != 0 && other == ownedMount) ||
-                (lastMount != 0 && other == lastMount);
-            const bool isPlayer = RdrNatives::PED::IsPedAPlayer(other);
+            const bool isHuman = RdrNatives::PED::IsPedHuman(other);
+            const bool isDead = RdrNatives::ENTITY::IsEntityDead(other);
+            const ScrVector3 coords = RdrNatives::ENTITY::GetEntityCoords(other, !isDead, true);
+            const float distanceM = DistanceBetween(playerCoords, coords);
 
-            if (!isPlayer && !isPlayerMount)
+            if (needAnimalScan && !isHuman && other != playerMount)
             {
-                NearbyPedSample sample;
+                AnimalSample sample;
                 sample.handle = other;
-                sample.isDead = false;
-                sample.isHuman = isHuman;
-                sample.isPlayer = false;
-                sample.isPlayerMount = false;
-                if (!isHuman)
-                {
-                    const Hash modelHash = RdrNatives::ENTITY::GetEntityModel(other);
-                    sample.isHorse = RdrNatives::PED::IsThisModelAHorse(modelHash);
-                }
-                const Blip blip = RdrNatives::MAP::GetBlipFromEntity(other);
-                sample.hasBlip = (blip != 0) && RdrNatives::MAP::DoesBlipExist(blip);
-                int rel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerPed);
-                bool inCombat = RdrNatives::PED::IsPedInCombat(other, playerPed);
-                if (playerMount != 0)
-                {
-                    const int mountRel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerMount);
-                    if (mountRel == 5 || (mountRel == 4 && rel != 5))
-                    {
-                        rel = mountRel;
-                    }
-                    inCombat = inCombat || RdrNatives::PED::IsPedInCombat(other, playerMount);
-                }
-                sample.relationship = rel;
-                sample.inCombatWithPlayer = inCombat;
+                sample.isDead = isDead;
                 sample.distanceM = distanceM;
-                nearbySamples.push_back(sample);
+                if (isDead)
+                {
+                    const Entity killer = RdrNatives::PED::GetPedSourceOfDeath(other);
+                    sample.killedByPlayer =
+                        (killer == playerPed) ||
+                        (playerMount != 0 && killer == playerMount) ||
+                        (playerVehicle != 0 && killer == playerVehicle);
+                }
+                animalSamples.push_back(sample);
             }
+
+            const bool deadHumanEncounterCandidate =
+                config.showOnRandomEncounters && isDead && isHuman &&
+                distanceM <= config.randomEncounterRadiusM;
+
+            if (needNearbyScan && ((!isDead && distanceM <= maxNearbyRadius) || deadHumanEncounterCandidate))
+            {
+                const bool isPlayerMount =
+                    (other == playerMount) ||
+                    (ownedMount != 0 && other == ownedMount) ||
+                    (lastMount != 0 && other == lastMount);
+                const bool isPlayer = RdrNatives::PED::IsPedAPlayer(other);
+
+                if (!isPlayer && !isPlayerMount)
+                {
+                    const Blip blip = RdrNatives::MAP::GetBlipFromEntity(other);
+                    const bool hasBlip = (blip != 0) && RdrNatives::MAP::DoesBlipExist(blip);
+
+                    if (!isDead || hasBlip)
+                    {
+                        NearbyPedSample sample;
+                        sample.handle = other;
+                        sample.isDead = isDead;
+                        sample.isHuman = isHuman;
+                        sample.isPlayer = false;
+                        sample.isPlayerMount = false;
+                        sample.hasBlip = hasBlip;
+                        if (!isDead && !isHuman)
+                        {
+                            const Hash modelHash = RdrNatives::ENTITY::GetEntityModel(other);
+                            sample.isHorse = RdrNatives::PED::IsThisModelAHorse(modelHash);
+                            if (!sample.isHorse)
+                            {
+                                sample.predatorClass = ClassifyPredatorModel(modelHash);
+                            }
+                        }
+                        int rel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerPed);
+                        const int reverseRel = RdrNatives::PED::GetRelationshipBetweenPeds(playerPed, other);
+                        if (reverseRel == 5 || (reverseRel == 4 && rel != 5))
+                        {
+                            rel = reverseRel;
+                        }
+                        bool inCombat = !isDead && RdrNatives::PED::IsPedInCombat(other, playerPed);
+                        if (playerMount != 0 && !isDead)
+                        {
+                            const int mountRel = RdrNatives::PED::GetRelationshipBetweenPeds(other, playerMount);
+                            if (mountRel == 5 || (mountRel == 4 && rel != 5))
+                            {
+                                rel = mountRel;
+                            }
+                            inCombat = inCombat || RdrNatives::PED::IsPedInCombat(other, playerMount);
+                        }
+                        sample.relationship = rel;
+                        sample.inCombatWithPlayer = inCombat;
+                        if (sample.predatorClass != PredatorClass::None)
+                        {
+                            sample.predatorAlerted =
+                                inCombat ||
+                                RdrNatives::PED::IsPedRespondingToThreat(other) ||
+                                RdrNatives::PED::IsPedFleeing(other);
+                        }
+                        sample.distanceM = distanceM;
+                        nearbySamples.push_back(sample);
+                    }
+                }
+            }
+        }
+
+        if (needAnimalScan)
+        {
+            outAnimalKilled = state.animalTracker.Update(animalSamples, config.animalKillNearbyRadiusM);
+        }
+
+        if (needNearbyScan)
+        {
+            const WorldThreatResult threat = EvaluateNearbyPeds(nearbySamples, config);
+            state.cachedNearbyEnemy = threat.nearbyEnemy;
+            state.cachedRandomEncounter = threat.randomEncounter;
+            state.cachedEnemyDebug = threat.enemyDebug;
+            state.cachedEncounterDebug = threat.encounterDebug;
         }
     }
 
-    if (needAnimalScan)
+    if (config.showOnRandomEncounters && !inMission && !state.cachedRandomEncounter && worldGetAllVehiclesFn != nullptr)
     {
-        outAnimalKilled = state.animalTracker.Update(animalSamples, config.animalKillNearbyRadiusM);
-    }
-
-    if (needNearbyScan)
-    {
-        const WorldThreatResult threat = EvaluateNearbyPeds(nearbySamples, config);
-        state.cachedNearbyEnemy = threat.nearbyEnemy;
-        state.cachedRandomEncounter = threat.randomEncounter;
+        constexpr int kMaxVehicles = 128;
+        std::vector<int> vehPool(kMaxVehicles, 0);
+        const int vehCount = worldGetAllVehiclesFn(vehPool.data(), kMaxVehicles);
+        for (int i = 0; i < vehCount && i < kMaxVehicles; ++i)
+        {
+            const Vehicle veh = vehPool[static_cast<size_t>(i)];
+            if (veh == 0 || veh == playerVehicle || !RdrNatives::ENTITY::DoesEntityExist(veh))
+            {
+                continue;
+            }
+            const ScrVector3 coords = RdrNatives::ENTITY::GetEntityCoords(veh, false, true);
+            const float vehDist = DistanceBetween(playerCoords, coords);
+            if (vehDist > config.randomEncounterRadiusM)
+            {
+                continue;
+            }
+            const Blip blip = RdrNatives::MAP::GetBlipFromEntity(veh);
+            if (blip != 0 && RdrNatives::MAP::DoesBlipExist(blip))
+            {
+                state.cachedRandomEncounter = true;
+                state.cachedEncounterDebug = ThreatDebugInfo{
+                    "VehicleBlip", false, false, true, false, false, 255, vehDist};
+                break;
+            }
+        }
     }
 }
 
@@ -286,7 +384,8 @@ float ComputeStaminaRatio(Ped ped)
 
 GameSnapshot CaptureSnapshot(
     const ModConfig& config,
-    WorldGetAllPedsFn worldGetAllPedsFn,
+    WorldGetAllEntitiesFn worldGetAllPedsFn,
+    WorldGetAllEntitiesFn worldGetAllVehiclesFn,
     WorldScanState& scanState)
 {
     GameSnapshot snap;
@@ -378,9 +477,89 @@ GameSnapshot CaptureSnapshot(
     }
 
     snap.waypointActive = RdrNatives::MAP::IsWaypointActive();
-    snap.gpsRouteActive =
-        RdrNatives::PATHFIND::GetGpsBlipRouteFound() &&
-        (RdrNatives::PATHFIND::GetGpsBlipRouteLength() > 0);
+    const bool gpsRouteFound = RdrNatives::PATHFIND::GetGpsBlipRouteFound();
+    const int gpsRouteLength = gpsRouteFound ? RdrNatives::PATHFIND::GetGpsBlipRouteLength() : 0;
+    snap.gpsRouteActive = gpsRouteFound && (gpsRouteLength > 0);
+    if (snap.gpsRouteActive)
+    {
+        snap.routeRemainingM = static_cast<float>(gpsRouteLength);
+    }
+    else if (snap.waypointActive)
+    {
+        const ScrVector3 playerCoords = RdrNatives::ENTITY::GetEntityCoords(ped, true, true);
+        const ScrVector3 wpCoords = RdrNatives::MAP::GetWaypointCoords();
+        const float dx = playerCoords.x - wpCoords.x;
+        const float dy = playerCoords.y - wpCoords.y;
+        snap.routeRemainingM = std::sqrt(dx * dx + dy * dy);
+    }
+
+    if (config.showOnRouteJunctions && (snap.waypointActive || snap.gpsRouteActive) && snap.movementSpeedMps >= 1.5f)
+    {
+        if (scanState.lastJunctionScanMs == 0 || (snap.timestampMs - scanState.lastJunctionScanMs) >= 250)
+        {
+            scanState.lastJunctionScanMs = snap.timestampMs;
+
+            Entity moveEntity = ped;
+            if (snap.isOnMount)
+            {
+                const Ped mount = RdrNatives::PED::GetMount(ped);
+                if (mount != 0 && RdrNatives::ENTITY::DoesEntityExist(mount))
+                {
+                    moveEntity = mount;
+                }
+            }
+            else if (snap.isInVehicle)
+            {
+                const Vehicle veh = RdrNatives::PED::GetVehiclePedIsIn(ped, false);
+                if (veh != 0 && RdrNatives::ENTITY::DoesEntityExist(veh))
+                {
+                    moveEntity = veh;
+                }
+            }
+
+            const ScrVector3 pos = RdrNatives::ENTITY::GetEntityCoords(moveEntity, true, true);
+            const ScrVector3 fwd = RdrNatives::ENTITY::GetEntityForwardVector(moveEntity);
+            const float lookaheadM = std::clamp(
+                config.routeJunctionLookaheadM * (snap.movementSpeedMps / 7.0f),
+                18.0f,
+                config.routeJunctionLookaheadM * 1.35f);
+            const float lookX = pos.x + fwd.x * lookaheadM;
+            const float lookY = pos.y + fwd.y * lookaheadM;
+            const float lookZ = pos.z + fwd.z * lookaheadM;
+
+            std::vector<RoadNodeSample> nodes;
+            nodes.reserve(6);
+            for (int nth = 1; nth <= 6; ++nth)
+            {
+                ScrOutVector3 nodePos;
+                ScrOutValue<float> nodeHeading;
+                ScrOutValue<int> numLanes;
+                if (!RdrNatives::PATHFIND::GetNthClosestVehicleNodeWithHeading(
+                        lookX, lookY, lookZ, nth,
+                        &nodePos, nodeHeading.Ptr(), numLanes.Ptr(),
+                        1, 3.0f, 0.0f))
+                {
+                    continue;
+                }
+
+                const ScrVector3 p = nodePos.ToVector3();
+                const float dx = p.x - lookX;
+                const float dy = p.y - lookY;
+                if ((dx * dx + dy * dy) <= 324.0f)
+                {
+                    nodes.push_back(RoadNodeSample{p.x, p.y, p.z, nodeHeading.Value()});
+                }
+            }
+
+            scanState.cachedRouteJunction = DetectRoadJunction(nodes, config.routeJunctionAngleDeg, 14.0f);
+        }
+    }
+    else
+    {
+        scanState.cachedRouteJunction = false;
+    }
+    snap.routeJunctionAhead = scanState.cachedRouteJunction;
+
     if (config.showOnMissionObjective)
     {
         const char* rawObjective = RdrNatives::UILOG::GetCachedObjective();
@@ -400,9 +579,11 @@ GameSnapshot CaptureSnapshot(
         ped,
         snap.isOnMount,
         snap.isInVehicle,
+        snap.inMission,
         snap.timestampMs,
         config,
         worldGetAllPedsFn,
+        worldGetAllVehiclesFn,
         scanState,
         snap.animalKilled);
     snap.nearbyEnemyDetected = scanState.cachedNearbyEnemy;
@@ -450,7 +631,8 @@ void ScriptMain()
     g_reloadVk.store(config.reloadConfigKey, std::memory_order_relaxed);
 
     DynamicMinimapController controller(config.initialMode);
-    const WorldGetAllPedsFn worldGetAllPedsFn = ResolveWorldGetAllPeds();
+    const WorldGetAllEntitiesFn worldGetAllPedsFn = ResolveWorldGetAllPeds();
+    const WorldGetAllEntitiesFn worldGetAllVehiclesFn = ResolveWorldGetAllVehicles();
     WorldScanState scanState;
 
     LogMessage(config, std::string("Initialized DynamicMinimap in mode: ") + ModeToString(controller.GetMode()));
@@ -498,16 +680,33 @@ void ScriptMain()
             LogMessage(config, std::string("Switched mode to: ") + ModeToString(newMode));
         }
 
-        const GameSnapshot snapshot = CaptureSnapshot(config, worldGetAllPedsFn, scanState);
+        const GameSnapshot snapshot = CaptureSnapshot(config, worldGetAllPedsFn, worldGetAllVehiclesFn, scanState);
         const RadarEvaluation eval = controller.Evaluate(snapshot, config);
 
         if (eval.action == RadarDecisionAction::ShowRadar)
         {
+            const auto buildDebugSuffix = [&]() -> std::string
+            {
+                if (!config.enableLogging)
+                {
+                    return {};
+                }
+                if (std::strcmp(eval.reason, "NearbyEnemy") == 0)
+                {
+                    return " | enemySrc=" + FormatThreatDebug(scanState.cachedEnemyDebug);
+                }
+                if (std::strcmp(eval.reason, "RandomEncounter") == 0)
+                {
+                    return " | encounterSrc=" + FormatThreatDebug(scanState.cachedEncounterDebug);
+                }
+                return {};
+            };
+
             if (appliedState != AppliedRadarState::Shown)
             {
                 RdrNatives::MAP::DisplayRadar(true);
                 appliedState = AppliedRadarState::Shown;
-                LogMessage(config, std::string("State -> Shown (") + eval.reason + ") | " + FormatSnapshotSummary(snapshot));
+                LogMessage(config, std::string("State -> Shown (") + eval.reason + ") | " + FormatSnapshotSummary(snapshot) + buildDebugSuffix());
                 lastLoggedReason = eval.reason;
                 lastTriggerLogMs = snapshot.timestampMs;
             }
@@ -517,7 +716,7 @@ void ScriptMain()
                 const bool periodicDue = (snapshot.timestampMs - lastTriggerLogMs >= 3000);
                 if (reasonChanged || periodicDue)
                 {
-                    LogMessage(config, std::string("Active trigger: ") + eval.reason + " | " + FormatSnapshotSummary(snapshot));
+                    LogMessage(config, std::string("Active trigger: ") + eval.reason + " | " + FormatSnapshotSummary(snapshot) + buildDebugSuffix());
                     lastLoggedReason = eval.reason;
                     lastTriggerLogMs = snapshot.timestampMs;
                 }

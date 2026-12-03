@@ -34,6 +34,7 @@ inline ScrVector3 GetEntityCoords(Entity entity, bool alive, bool realCoords)
 {
     return Invoke<ScrVector3>(0xA86D5F069399F44DULL, entity, alive, realCoords);
 }
+inline ScrVector3 GetEntityForwardVector(Entity entity) { return Invoke<ScrVector3>(0x2412D9C05BB09B97ULL, entity); }
 inline Hash GetEntityModel(Entity entity) { return Invoke<Hash>(0xDA76A9F39210D365ULL, entity); }
 } // namespace ENTITY
 
@@ -47,6 +48,8 @@ inline Ped GetLastMount(Ped ped) { return Invoke<Ped>(0x4C8B59171957BCF7ULL, ped
 inline Entity GetPedSourceOfDeath(Ped ped) { return Invoke<Entity>(0x93C8B64DEB84728CULL, ped); }
 inline Vehicle GetVehiclePedIsIn(Ped ped, bool includeLastVehicle) { return Invoke<Vehicle>(0x9A9112A0FE9A4713ULL, ped, includeLastVehicle); }
 inline bool IsPedInCombat(Ped ped, Ped target) { return Invoke<bool>(0x4859F1FC66A6278EULL, ped, target); }
+inline bool IsPedFleeing(Ped ped) { return Invoke<bool>(0xBBCCE00B381F8482ULL, ped); }
+inline bool IsPedRespondingToThreat(Ped ped) { return Invoke<bool>(0x77525BBF433F2CD6ULL, ped); }
 inline bool IsPedInMeleeCombat(Ped ped) { return Invoke<bool>(0x4E209B2C1EAD5159ULL, ped); }
 inline bool IsPedShooting(Ped ped) { return Invoke<bool>(0x34616828CD07F1A1ULL, ped); }
 inline bool IsPedSprinting(Ped ped) { return Invoke<bool>(0x57E457CD2C0FC168ULL, ped); }
@@ -84,6 +87,7 @@ inline void DisplayRadar(bool toggle) { Invoke<void>(0x1B3DA717B9AFF828ULL, togg
 inline bool IsRadarHidden() { return Invoke<bool>(0x1B82FD5FFA4D666EULL); }
 inline void SetRadarZoom(int zoomLevel) { Invoke<void>(0xCAF6489DA2C8DD9EULL, zoomLevel); }
 inline bool IsWaypointActive() { return Invoke<bool>(0x202B1BBFC6AB5EE4ULL); }
+inline ScrVector3 GetWaypointCoords() { return Invoke<ScrVector3>(0x29B30D07C3F7873BULL); }
 inline Blip GetBlipFromEntity(Entity entity) { return Invoke<Blip>(0x6D2C41A8BD6D6FD0ULL, entity); }
 inline bool DoesBlipExist(Blip blip) { return Invoke<bool>(0xCD82FA174080B3B1ULL, blip); }
 } // namespace MAP
@@ -115,6 +119,16 @@ namespace PATHFIND
 {
 inline bool GetGpsBlipRouteFound() { return Invoke<bool>(0x869DAACBBE9FA006ULL); }
 inline int GetGpsBlipRouteLength() { return Invoke<int>(0xBBB45C3CF5C8AA85ULL); }
+inline bool GetNthClosestVehicleNodeWithHeading(
+    float x, float y, float z, int nthClosest,
+    ScrOutVector3* outPosition, float* outHeading, int* outNumLanes,
+    int nodeFlags, float zMeasureMult, float zTolerance)
+{
+    return Invoke<bool>(
+        0x591B40D4390DB54AULL,
+        x, y, z, nthClosest, outPosition, outHeading, outNumLanes,
+        nodeFlags, zMeasureMult, zTolerance);
+}
 } // namespace PATHFIND
 
 namespace UILOG

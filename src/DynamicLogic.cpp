@@ -2,6 +2,7 @@
 #include "Joaat.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace
@@ -29,16 +30,78 @@ bool UpdateCoreAnchor(int currentValue, int& anchorValue, int dropThreshold) noe
 }
 } // namespace
 
+float RoadAxisAngleDiffDeg(float h1, float h2) noexcept
+{
+    float diff = std::fmod(std::fabs(h1 - h2), 180.0f);
+    if (diff < 0.0f)
+    {
+        diff += 180.0f;
+    }
+    if (diff > 90.0f)
+    {
+        diff = 180.0f - diff;
+    }
+    return diff;
+}
+
+bool DetectRoadJunction(
+    const std::vector<RoadNodeSample>& nodes,
+    float minAngleDiffDeg,
+    float maxClusterRadiusM) noexcept
+{
+    if (nodes.size() < 2)
+    {
+        return false;
+    }
+
+    const float maxDistSq = maxClusterRadiusM * maxClusterRadiusM;
+    for (size_t i = 0; i < nodes.size(); ++i)
+    {
+        for (size_t j = i + 1; j < nodes.size(); ++j)
+        {
+            const float dx = nodes[i].x - nodes[j].x;
+            const float dy = nodes[i].y - nodes[j].y;
+            if ((dx * dx + dy * dy) <= maxDistSq &&
+                RoadAxisAngleDiffDeg(nodes[i].headingDeg, nodes[j].headingDeg) >= minAngleDiffDeg)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, const ModConfig& config) noexcept
 {
     WorldThreatResult result;
 
     for (const NearbyPedSample& p : peds)
     {
-        if (p.handle == 0 || p.isDead || p.isPlayer || p.isPlayerMount)
+        if (p.handle == 0 || p.isPlayer || p.isPlayerMount)
         {
             continue;
         }
+
+        if (p.isDead)
+        {
+            if (config.showOnRandomEncounters &&
+                p.isHuman && p.hasBlip &&
+                p.relationship != 0 && p.relationship != 1 && p.relationship != 5 &&
+                p.distanceM <= config.randomEncounterRadiusM)
+            {
+                if (!result.randomEncounter)
+                {
+                    result.randomEncounter = true;
+                    result.encounterDebug = ThreatDebugInfo{
+                        "DeadHumanBlip", p.isHuman, p.isDead, p.hasBlip,
+                        p.inCombatWithPlayer, p.predatorAlerted, p.relationship, p.distanceM};
+                }
+            }
+            continue;
+        }
+
+        constexpr float kSmallPredatorRadiusM = 14.0f;
+        constexpr float kLargePredatorRadiusM = 30.0f;
 
         const bool hostileWithBlip =
             p.hasBlip && (p.relationship == 5 || p.relationship == 4 || p.inCombatWithPlayer);
@@ -49,11 +112,33 @@ WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, c
             p.isHuman && (p.relationship == 5 || p.inCombatWithPlayer);
         const bool animalInCombat =
             !p.isHuman && !p.isHorse && p.inCombatWithPlayer;
-        const bool isEnemy = hostileWithBlip || blippedThreatAnimal || hostileHuman || animalInCombat;
+        const bool nearbySmallPredator =
+            !p.isHuman && !p.isHorse && p.predatorClass == PredatorClass::Small &&
+            p.predatorAlerted &&
+            p.distanceM <= std::min(config.enemyDetectionRadiusM, kSmallPredatorRadiusM);
+        const bool nearbyLargePredator =
+            !p.isHuman && !p.isHorse && p.predatorClass == PredatorClass::Large &&
+            p.predatorAlerted &&
+            p.distanceM <= std::min(config.enemyDetectionRadiusM, kLargePredatorRadiusM);
+        const bool isEnemy =
+            hostileWithBlip || blippedThreatAnimal || hostileHuman ||
+            animalInCombat || nearbySmallPredator || nearbyLargePredator;
 
         if (config.showOnNearbyEnemies && isEnemy && p.distanceM <= config.enemyDetectionRadiusM)
         {
-            result.nearbyEnemy = true;
+            if (!result.nearbyEnemy)
+            {
+                const char* rule =
+                    hostileWithBlip ? "HostileBlip" :
+                    blippedThreatAnimal ? "BlippedAnimal" :
+                    hostileHuman ? "HostileHuman" :
+                    animalInCombat ? "AnimalCombat" :
+                    nearbySmallPredator ? "SmallPredator" : "LargePredator";
+                result.nearbyEnemy = true;
+                result.enemyDebug = ThreatDebugInfo{
+                    rule, p.isHuman, p.isDead, p.hasBlip,
+                    p.inCombatWithPlayer, p.predatorAlerted, p.relationship, p.distanceM};
+            }
         }
 
         if (config.showOnRandomEncounters && !isEnemy &&
@@ -62,7 +147,13 @@ WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, c
             !p.inCombatWithPlayer &&
             p.distanceM <= config.randomEncounterRadiusM)
         {
-            result.randomEncounter = true;
+            if (!result.randomEncounter)
+            {
+                result.randomEncounter = true;
+                result.encounterDebug = ThreatDebugInfo{
+                    "HumanBlip", p.isHuman, p.isDead, p.hasBlip,
+                    p.inCombatWithPlayer, p.predatorAlerted, p.relationship, p.distanceM};
+            }
         }
 
         if ((!config.showOnNearbyEnemies || result.nearbyEnemy) &&
@@ -180,6 +271,8 @@ void DynamicMinimapController::ResetBaselines() noexcept
     wasOnMount_ = false;
     wasMountedOrInVehicle_ = false;
     wasWaypointActive_ = false;
+    wasGpsRouteActive_ = false;
+    wasFarFromRouteDest_ = false;
     prevObjectiveHash_ = 0;
 }
 
@@ -251,7 +344,7 @@ bool DynamicMinimapController::HasActiveContinuousTrigger(
         outReason = "NearbyEnemy";
         return true;
     }
-    if (config.showOnRandomEncounters && snapshot.randomEncounterDetected)
+    if (config.showOnRandomEncounters && !snapshot.inMission && snapshot.randomEncounterDetected)
     {
         outReason = "RandomEncounter";
         return true;
@@ -344,15 +437,26 @@ bool DynamicMinimapController::HasActiveContinuousTrigger(
         outReason = "AlwaysOnMount";
         return true;
     }
-    if (config.alwaysShowWithWaypoint && snapshot.waypointActive)
+    if (config.showOnRouteJunctions)
     {
-        outReason = "AlwaysWithWaypoint";
-        return true;
+        if ((snapshot.waypointActive || snapshot.gpsRouteActive) && snapshot.routeJunctionAhead)
+        {
+            outReason = "RouteJunction";
+            return true;
+        }
     }
-    if (config.showOnMissionRoute && snapshot.gpsRouteActive && !snapshot.waypointActive)
+    else
     {
-        outReason = "MissionRoute";
-        return true;
+        if (config.alwaysShowWithWaypoint && snapshot.waypointActive)
+        {
+            outReason = "AlwaysWithWaypoint";
+            return true;
+        }
+        if (config.showOnMissionRoute && snapshot.gpsRouteActive && !snapshot.waypointActive)
+        {
+            outReason = "MissionRoute";
+            return true;
+        }
     }
     if (config.alwaysShowInMission && snapshot.inMission)
     {
@@ -373,22 +477,32 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
     {
         initializedBaseline_ = true;
         prevHealth_ = snapshot.health;
+        prevHealthCore_ = snapshot.healthCore;
         playerCoreAnchors_ = {snapshot.healthCore, snapshot.staminaCore, snapshot.deadEyeCore};
         wasOnMount_ = snapshot.isOnMount;
         mountCoreAnchors_ = {snapshot.mountHealthCore, snapshot.mountStaminaCore};
         wasMountedOrInVehicle_ = mountedOrInVehicle;
         wasWaypointActive_ = snapshot.waypointActive;
+        wasGpsRouteActive_ = snapshot.gpsRouteActive;
+        const bool routeActiveInit = snapshot.waypointActive || snapshot.gpsRouteActive;
+        wasFarFromRouteDest_ = routeActiveInit && (snapshot.routeRemainingM > 80.0f);
         prevObjectiveHash_ = snapshot.missionObjectiveHash;
         return nullptr;
     }
 
     const char* reason = nullptr;
 
-    if (config.showOnHealthDamage && snapshot.health < prevHealth_)
+    const int healthDrop = prevHealth_ - snapshot.health;
+    const int coreDrop = (prevHealthCore_ >= 0 && snapshot.healthCore >= 0)
+                             ? std::max(0, prevHealthCore_ - snapshot.healthCore)
+                             : 0;
+    if (config.showOnHealthDamage && healthDrop > 0 &&
+        (healthDrop >= 5 || healthDrop > coreDrop))
     {
         reason = "HealthDamage";
     }
     prevHealth_ = snapshot.health;
+    prevHealthCore_ = snapshot.healthCore;
 
     if (config.showOnCoreDrop)
     {
@@ -425,11 +539,34 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
     }
     wasMountedOrInVehicle_ = mountedOrInVehicle;
 
-    if (config.showBrieflyOnWaypointSet && snapshot.waypointActive && !wasWaypointActive_ && !reason)
+    if ((config.showBrieflyOnWaypointSet || config.showOnRouteJunctions) &&
+        snapshot.waypointActive && !wasWaypointActive_ && !reason)
     {
         reason = "WaypointSet";
     }
     wasWaypointActive_ = snapshot.waypointActive;
+
+    if (config.showOnRouteJunctions && snapshot.gpsRouteActive && !wasGpsRouteActive_ && !reason)
+    {
+        reason = "RouteStart";
+    }
+    wasGpsRouteActive_ = snapshot.gpsRouteActive;
+
+    const bool routeActive = snapshot.waypointActive || snapshot.gpsRouteActive;
+    if (!routeActive)
+    {
+        wasFarFromRouteDest_ = false;
+    }
+    else if (snapshot.routeRemainingM > 80.0f)
+    {
+        wasFarFromRouteDest_ = true;
+    }
+    else if (config.showOnRouteJunctions && wasFarFromRouteDest_ &&
+             snapshot.routeRemainingM >= 0.0f && snapshot.routeRemainingM <= 60.0f && !reason)
+    {
+        reason = "RouteArrival";
+        wasFarFromRouteDest_ = false;
+    }
 
     if (config.showOnMissionObjective &&
         snapshot.missionObjectiveHash != 0 &&

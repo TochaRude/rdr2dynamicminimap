@@ -2,6 +2,7 @@
 #include "DynamicLogic.h"
 #include "Joaat.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -93,8 +94,9 @@ void TestCalmAndLingerBehavior()
     assert(std::strcmp(eval.reason, "Hidden") == 0);
     assert(ctrl.DidModHideRadar());
 
-    // Default AlwaysShowWithWaypoint == true keeps radar visible while waypoint is active.
+    // AlwaysShowWithWaypoint == true (with ShowOnRouteJunctions == false) keeps radar visible while waypoint is active.
     assert(cfg.alwaysShowWithWaypoint == true);
+    cfg.showOnRouteJunctions = false;
     auto wpSnap = MakeCalmSnapshot(8000);
     wpSnap.waypointActive = true;
     eval = ctrl.Evaluate(wpSnap, cfg);
@@ -350,6 +352,25 @@ void TestHorseWhistleAndAnimalKill()
         {103, true, false, 45.0f}
     }, cfg.animalKillNearbyRadiusM));
 
+    // Passive 1-HP core decay must NOT trigger HealthDamage, while real damage MUST trigger it.
+    DynamicMinimapController hpCtrl(ModMode::Dynamic);
+    auto hpBase = MakeCalmSnapshot(20000);
+    hpBase.health = 556;
+    hpBase.healthCore = 56;
+    assert(hpCtrl.Evaluate(hpBase, cfg).action == RadarDecisionAction::HideRadar);
+
+    auto coreDecay = MakeCalmSnapshot(21000);
+    coreDecay.health = 555;
+    coreDecay.healthCore = 55;
+    assert(hpCtrl.Evaluate(coreDecay, cfg).action == RadarDecisionAction::HideRadar);
+
+    auto realDmg = MakeCalmSnapshot(22000);
+    realDmg.health = 545;
+    realDmg.healthCore = 55;
+    auto dmgEval = hpCtrl.Evaluate(realDmg, cfg);
+    assert(dmgEval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(dmgEval.reason, "HealthDamage") == 0);
+
     // Controller holds AnimalKilled for animalKillDurationMs (6000 ms).
     auto killSnap = MakeCalmSnapshot(11000);
     killSnap.animalKilled = true;
@@ -373,7 +394,7 @@ void TestNearbyEnemiesAndRandomEncounters()
     cfg.showOnRandomEncounters = true;
     cfg.randomEncounterRadiusM = 75.0f;
 
-    // 1. Unalerted hostile human inside radius (even without blip) -> nearbyEnemy
+    // 1. Unalerted hostile human inside radius (relationship 5 or 4, even without blip) -> nearbyEnemy; neutral -> ignored
     NearbyPedSample hostileHuman;
     hostileHuman.handle = 201;
     hostileHuman.isHuman = true;
@@ -381,6 +402,31 @@ void TestNearbyEnemiesAndRandomEncounters()
     hostileHuman.distanceM = 40.0f;
     auto res = EvaluateNearbyPeds({hostileHuman}, cfg);
     assert(res.nearbyEnemy && !res.randomEncounter);
+
+    NearbyPedSample dislikeHuman;
+    dislikeHuman.handle = 213;
+    dislikeHuman.isHuman = true;
+    dislikeHuman.relationship = 4;
+    dislikeHuman.hasBlip = false;
+    dislikeHuman.inCombatWithPlayer = false;
+    dislikeHuman.distanceM = 45.0f;
+    res = EvaluateNearbyPeds({dislikeHuman}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    dislikeHuman.hasBlip = true;
+    res = EvaluateNearbyPeds({dislikeHuman}, cfg);
+    assert(res.nearbyEnemy && !res.randomEncounter);
+    assert(std::strcmp(res.enemyDebug.rule, "HostileBlip") == 0);
+
+    NearbyPedSample neutralHuman;
+    neutralHuman.handle = 214;
+    neutralHuman.isHuman = true;
+    neutralHuman.relationship = 3;
+    neutralHuman.hasBlip = false;
+    neutralHuman.inCombatWithPlayer = false;
+    neutralHuman.distanceM = 15.0f;
+    res = EvaluateNearbyPeds({neutralHuman}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
 
     // 2. Unblipped animal not in combat -> ignored; animal in combat or with threat blip -> nearbyEnemy; horse/companion -> ignored
     NearbyPedSample unblippedPredator;
@@ -433,6 +479,52 @@ void TestNearbyEnemiesAndRandomEncounters()
     res = EvaluateNearbyPeds({companionAnimal}, cfg);
     assert(!res.nearbyEnemy && !res.randomEncounter);
 
+    // Tiered unblipped predator detection: only when alerted (reacting to threat/fleeing/combat), never unaware
+    NearbyPedSample unblippedBear;
+    unblippedBear.handle = 215;
+    unblippedBear.isHuman = false;
+    unblippedBear.predatorClass = PredatorClass::Large;
+    unblippedBear.predatorAlerted = false;
+    unblippedBear.hasBlip = false;
+    unblippedBear.inCombatWithPlayer = false;
+    unblippedBear.distanceM = 25.0f;
+    res = EvaluateNearbyPeds({unblippedBear}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    unblippedBear.predatorAlerted = true;
+    res = EvaluateNearbyPeds({unblippedBear}, cfg);
+    assert(res.nearbyEnemy && !res.randomEncounter);
+
+    unblippedBear.distanceM = 40.0f;
+    res = EvaluateNearbyPeds({unblippedBear}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    NearbyPedSample unblippedSnake;
+    unblippedSnake.handle = 216;
+    unblippedSnake.isHuman = false;
+    unblippedSnake.predatorClass = PredatorClass::Small;
+    unblippedSnake.predatorAlerted = false;
+    unblippedSnake.hasBlip = false;
+    unblippedSnake.inCombatWithPlayer = false;
+    unblippedSnake.distanceM = 12.0f;
+    res = EvaluateNearbyPeds({unblippedSnake}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    unblippedSnake.predatorAlerted = true;
+    res = EvaluateNearbyPeds({unblippedSnake}, cfg);
+    assert(res.nearbyEnemy && !res.randomEncounter);
+
+    unblippedSnake.distanceM = 20.0f;
+    res = EvaluateNearbyPeds({unblippedSnake}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    assert(ClassifyPredatorModel(Joaat("A_C_Bear_01")) == PredatorClass::Large);
+    assert(ClassifyPredatorModel(Joaat("A_C_BearBlack_01")) == PredatorClass::Large);
+    assert(ClassifyPredatorModel(Joaat("A_C_BearGrizzly_01")) == PredatorClass::Large);
+    assert(ClassifyPredatorModel(Joaat("A_C_LionMangy_01")) == PredatorClass::Large);
+    assert(ClassifyPredatorModel(Joaat("A_C_Snake_01")) == PredatorClass::Small);
+    assert(ClassifyPredatorModel(Joaat("A_C_Deer_01")) == PredatorClass::None);
+
     // 3. Dead or out-of-range enemies -> ignored
     NearbyPedSample deadEnemy = hostileHuman;
     deadEnemy.isDead = true;
@@ -442,7 +534,7 @@ void TestNearbyEnemiesAndRandomEncounters()
     res = EvaluateNearbyPeds({deadEnemy, farEnemy}, cfg);
     assert(!res.nearbyEnemy && !res.randomEncounter);
 
-    // 4. Neutral human with white-dot blip inside radius -> randomEncounter
+    // 4. Neutral human (alive or blipped dead encounter corpse) with white-dot blip inside radius -> randomEncounter; dead animal carcass -> ignored
     NearbyPedSample strangerEvent;
     strangerEvent.handle = 204;
     strangerEvent.isHuman = true;
@@ -451,6 +543,26 @@ void TestNearbyEnemiesAndRandomEncounters()
     strangerEvent.distanceM = 50.0f;
     res = EvaluateNearbyPeds({strangerEvent}, cfg);
     assert(!res.nearbyEnemy && res.randomEncounter);
+
+    NearbyPedSample deadHumanEncounter;
+    deadHumanEncounter.handle = 217;
+    deadHumanEncounter.isDead = true;
+    deadHumanEncounter.isHuman = true;
+    deadHumanEncounter.hasBlip = true;
+    deadHumanEncounter.relationship = 3;
+    deadHumanEncounter.distanceM = 60.0f;
+    res = EvaluateNearbyPeds({deadHumanEncounter}, cfg);
+    assert(!res.nearbyEnemy && res.randomEncounter);
+
+    NearbyPedSample deadAnimalCarcass;
+    deadAnimalCarcass.handle = 218;
+    deadAnimalCarcass.isDead = true;
+    deadAnimalCarcass.isHuman = false;
+    deadAnimalCarcass.hasBlip = true;
+    deadAnimalCarcass.relationship = 3;
+    deadAnimalCarcass.distanceM = 20.0f;
+    res = EvaluateNearbyPeds({deadAnimalCarcass}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
 
     // 5. Camp companion (0/1) with blip & player mount with blip -> ignored
     NearbyPedSample companion = strangerEvent;
@@ -493,6 +605,7 @@ void TestMissionRouteAndObjective()
     cfg.lingerDurationMs = 5000;
     cfg.eventFlashDurationMs = 4500;
     cfg.missionObjectiveDurationMs = 7000;
+    cfg.showOnRouteJunctions = false;
     cfg.showOnMissionRoute = true;
     cfg.showOnMissionObjective = true;
 
@@ -547,6 +660,100 @@ void TestMissionRouteAndObjective()
     assert(ctrl.Evaluate(playerWpSnap, cfg).action == RadarDecisionAction::HideRadar);
 }
 
+void TestRouteJunctionsAndMissionFollow()
+{
+    // 1. RoadAxisAngleDiffDeg folds 180-deg opposite directions to 0 deg and perpendicular to 90 deg.
+    assert(RoadAxisAngleDiffDeg(0.0f, 180.0f) < 0.01f);
+    assert(std::fabs(RoadAxisAngleDiffDeg(0.0f, 90.0f) - 90.0f) < 0.01f);
+    assert(std::fabs(RoadAxisAngleDiffDeg(350.0f, 35.0f) - 45.0f) < 0.01f);
+
+    // 2. DetectRoadJunction: straight/gentle curving road -> false; T-junction / Y-fork -> true; distant -> false.
+    assert(!DetectRoadJunction({
+        {0.0f, 0.0f, 0.0f, 10.0f},
+        {2.0f, 8.0f, 0.0f, 192.0f},
+        {4.0f, 16.0f, 0.0f, 14.0f}
+    }, 50.0f, 14.0f));
+
+    // Gentle curving road bending 40 deg over 24m (12m between adjacent nodes) -> false
+    assert(!DetectRoadJunction({
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 12.0f, 0.0f, 20.0f},
+        {4.0f, 23.3f, 0.0f, 40.0f}
+    }, 50.0f, 14.0f));
+
+    assert(DetectRoadJunction({
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {8.0f, 0.0f, 0.0f, 90.0f}
+    }, 50.0f, 14.0f));
+
+    assert(DetectRoadJunction({
+        {0.0f, 0.0f, 0.0f, 20.0f},
+        {7.0f, 7.0f, 0.0f, 75.0f}
+    }, 50.0f, 14.0f));
+
+    assert(!DetectRoadJunction({
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {25.0f, 0.0f, 0.0f, 90.0f}
+    }, 50.0f, 14.0f));
+
+    // 3. Controller in ShowOnRouteJunctions mode: start -> hide on straight -> show at junction -> linger/hide -> arrival flash.
+    ModConfig cfg;
+    cfg.lingerDurationMs = 5000;
+    cfg.eventFlashDurationMs = 4500;
+    cfg.showOnRouteJunctions = true;
+
+    DynamicMinimapController ctrl(ModMode::Dynamic);
+    assert(ctrl.Evaluate(MakeCalmSnapshot(1000), cfg).action == RadarDecisionAction::HideRadar);
+
+    // Route starts (yellow mission route or red waypoint) -> brief flash
+    auto routeStart = MakeCalmSnapshot(2000);
+    routeStart.gpsRouteActive = true;
+    routeStart.routeRemainingM = 250.0f;
+    auto eval = ctrl.Evaluate(routeStart, cfg);
+    assert(eval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(eval.reason, "RouteStart") == 0);
+
+    // Straight stretch after flash -> hidden
+    auto straight = MakeCalmSnapshot(7000);
+    straight.gpsRouteActive = true;
+    straight.routeRemainingM = 180.0f;
+    assert(ctrl.Evaluate(straight, cfg).action == RadarDecisionAction::HideRadar);
+
+    // Junction ahead -> shown
+    auto junc = MakeCalmSnapshot(8000);
+    junc.gpsRouteActive = true;
+    junc.routeRemainingM = 120.0f;
+    junc.routeJunctionAhead = true;
+    eval = ctrl.Evaluate(junc, cfg);
+    assert(eval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(eval.reason, "RouteJunction") == 0);
+
+    // Past junction -> lingers then hides
+    straight.timestampMs = 14000;
+    straight.routeRemainingM = 95.0f;
+    assert(ctrl.Evaluate(straight, cfg).action == RadarDecisionAction::HideRadar);
+
+    // Approaching destination (<= 60m after being > 80m) -> RouteArrival flash
+    auto arrival = MakeCalmSnapshot(15000);
+    arrival.gpsRouteActive = true;
+    arrival.routeRemainingM = 50.0f;
+    eval = ctrl.Evaluate(arrival, cfg);
+    assert(eval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(eval.reason, "RouteArrival") == 0);
+
+    // 4. Mission follow scenario: following a yellow-dot NPC at constant 15m in mission stays hidden.
+    DynamicMinimapController followCtrl(ModMode::Dynamic);
+    auto followBase = MakeCalmSnapshot(1000);
+    followBase.inMission = true;
+    followBase.randomEncounterDetected = true;
+    followBase.gpsRouteActive = true;
+    followBase.routeRemainingM = 15.0f;
+    assert(followCtrl.Evaluate(followBase, cfg).action == RadarDecisionAction::HideRadar);
+
+    followBase.timestampMs = 10000;
+    assert(followCtrl.Evaluate(followBase, cfg).action == RadarDecisionAction::HideRadar);
+}
+
 void TestIniParser()
 {
     std::istringstream ini(
@@ -576,6 +783,9 @@ void TestIniParser()
         "HorseWhistleDurationMs = 9500\n"
         "AlwaysShowWithWaypoint = false\n"
         "ShowOnMissionRoute = false\n"
+        "ShowOnRouteJunctions = false\n"
+        "RouteJunctionLookaheadM = 42.5\n"
+        "RouteJunctionAngleDeg = 40.0\n"
         "ShowOnMissionObjective = false\n"
         "MissionObjectiveDurationMs = 8500\n"
         "[Hotkeys]\n"
@@ -604,6 +814,9 @@ void TestIniParser()
     assert(cfg.horseWhistleDurationMs == 9500);
     assert(cfg.alwaysShowWithWaypoint == false);
     assert(cfg.showOnMissionRoute == false);
+    assert(cfg.showOnRouteJunctions == false);
+    assert(cfg.routeJunctionLookaheadM > 42.4f && cfg.routeJunctionLookaheadM < 42.6f);
+    assert(cfg.routeJunctionAngleDeg > 39.9f && cfg.routeJunctionAngleDeg < 40.1f);
     assert(cfg.showOnMissionObjective == false);
     assert(cfg.missionObjectiveDurationMs == 8500);
     assert(cfg.toggleModeKey == 0x77); // F8
@@ -623,6 +836,7 @@ int main()
     TestHorseWhistleAndAnimalKill();
     TestNearbyEnemiesAndRandomEncounters();
     TestMissionRouteAndObjective();
+    TestRouteJunctionsAndMissionFollow();
     TestIniParser();
 
     std::cout << "All DynamicMinimap unit tests passed!" << std::endl;

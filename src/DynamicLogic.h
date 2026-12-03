@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Config.h"
+#include "Joaat.h"
 
 #include <array>
 #include <cstdint>
@@ -60,6 +61,8 @@ struct GameSnapshot
 
     bool waypointActive = false;
     bool gpsRouteActive = false;
+    bool routeJunctionAhead = false;
+    float routeRemainingM = -1.0f;
     uint32_t missionObjectiveHash = 0;
     bool inMission = false;
 };
@@ -92,6 +95,8 @@ struct NearbyPedSample
     bool isDead = false;
     bool isHuman = false;
     bool isHorse = false;
+    PredatorClass predatorClass = PredatorClass::None;
+    bool predatorAlerted = false;
     bool isPlayer = false;
     bool isPlayerMount = false;
     bool hasBlip = false;
@@ -100,11 +105,39 @@ struct NearbyPedSample
     float distanceM = 0.0f;
 };
 
+struct ThreatDebugInfo
+{
+    const char* rule = "None";
+    bool isHuman = false;
+    bool isDead = false;
+    bool hasBlip = false;
+    bool inCombat = false;
+    bool predatorAlerted = false;
+    int relationship = 255;
+    float distanceM = 0.0f;
+};
+
 struct WorldThreatResult
 {
     bool nearbyEnemy = false;
     bool randomEncounter = false;
+    ThreatDebugInfo enemyDebug;
+    ThreatDebugInfo encounterDebug;
 };
+
+struct RoadNodeSample
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float headingDeg = 0.0f;
+};
+
+float RoadAxisAngleDiffDeg(float h1, float h2) noexcept;
+bool DetectRoadJunction(
+    const std::vector<RoadNodeSample>& nodes,
+    float minAngleDiffDeg,
+    float maxClusterRadiusM = 14.0f) noexcept;
 
 WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, const ModConfig& config) noexcept;
 
@@ -148,10 +181,13 @@ private:
 
     bool initializedBaseline_ = false;
     int prevHealth_ = 0;
+    int prevHealthCore_ = 100;
     std::array<int, 3> playerCoreAnchors_{100, 100, 100};
     bool wasOnMount_ = false;
     std::array<int, 2> mountCoreAnchors_{100, 100};
     bool wasMountedOrInVehicle_ = false;
     bool wasWaypointActive_ = false;
+    bool wasGpsRouteActive_ = false;
+    bool wasFarFromRouteDest_ = false;
     uint32_t prevObjectiveHash_ = 0;
 };

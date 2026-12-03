@@ -107,7 +107,8 @@ WorldThreatResult EvaluateNearbyPeds(const std::vector<NearbyPedSample>& peds, c
             p.hasBlip && (p.relationship == 5 || p.relationship == 4 || p.inCombatWithPlayer);
         const bool blippedThreatAnimal =
             !p.isHuman && !p.isHorse && p.hasBlip &&
-            p.relationship != 0 && p.relationship != 1;
+            p.predatorClass != PredatorClass::None &&
+            p.relationship != 0 && p.relationship != 1 && p.relationship != 2;
         const bool hostileHuman =
             p.isHuman && (p.relationship == 5 || p.inCombatWithPlayer);
         const bool animalInCombat =

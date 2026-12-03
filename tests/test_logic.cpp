@@ -454,10 +454,33 @@ void TestNearbyEnemiesAndRandomEncounters()
     NearbyPedSample blippedPredator;
     blippedPredator.handle = 210;
     blippedPredator.isHuman = false;
+    blippedPredator.predatorClass = PredatorClass::Large;
     blippedPredator.relationship = 3;
     blippedPredator.hasBlip = true;
     blippedPredator.distanceM = 35.0f;
     res = EvaluateNearbyPeds({blippedPredator}, cfg);
+    assert(res.nearbyEnemy && !res.randomEncounter);
+
+    // Modded / adopted companion dog with a blip (non-predator, relationship 3 or 2) -> ignored
+    NearbyPedSample huntingDog;
+    huntingDog.handle = 219;
+    huntingDog.isHuman = false;
+    huntingDog.isHorse = false;
+    huntingDog.predatorClass = PredatorClass::None;
+    huntingDog.relationship = 3;
+    huntingDog.hasBlip = true;
+    huntingDog.inCombatWithPlayer = false;
+    huntingDog.distanceM = 5.0f;
+    res = EvaluateNearbyPeds({huntingDog}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    huntingDog.relationship = 2;
+    res = EvaluateNearbyPeds({huntingDog}, cfg);
+    assert(!res.nearbyEnemy && !res.randomEncounter);
+
+    // Hostile bounty hunter dog with blip and relationship 5 -> nearbyEnemy
+    huntingDog.relationship = 5;
+    res = EvaluateNearbyPeds({huntingDog}, cfg);
     assert(res.nearbyEnemy && !res.randomEncounter);
 
     NearbyPedSample blippedHorse;

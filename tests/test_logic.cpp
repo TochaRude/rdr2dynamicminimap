@@ -165,10 +165,12 @@ void TestCombatAndWeapons()
     assert(eval.inCombatContext);
     assert(std::strcmp(eval.reason, "Wanted") == 0);
 
-    // Dead Eye and Eagle Eye trigger checks.
+    // Dead Eye (even with a drawn combat weapon) and Eagle Eye trigger checks.
     assert(ctrl.Evaluate(MakeCalmSnapshot(18000), cfg).action == RadarDecisionAction::HideRadar);
     auto deadEyeSnap = MakeCalmSnapshot(18100);
     deadEyeSnap.inDeadEye = true;
+    deadEyeSnap.isArmed = true;
+    deadEyeSnap.mainHandWeapon = Joaat("WEAPON_REVOLVER_CATTLEMAN");
     eval = ctrl.Evaluate(deadEyeSnap, cfg);
     assert(eval.action == RadarDecisionAction::ShowRadar);
     assert(eval.inCombatContext);
@@ -283,6 +285,27 @@ void TestYieldAndPauseMenuSafety()
     assert(ctrl.Evaluate(MakeCalmSnapshot(3100), cfg).action == RadarDecisionAction::HideRadar);
 }
 
+void TestAlwaysOffIgnoresPauseMenu()
+{
+    ModConfig cfg;
+    DynamicMinimapController ctrl(ModMode::AlwaysOff);
+
+    // AlwaysOff hides the radar during gameplay...
+    assert(ctrl.Evaluate(MakeCalmSnapshot(1000), cfg).action == RadarDecisionAction::HideRadar);
+    assert(ctrl.DidModHideRadar());
+
+    // ...and must not be force-shown while the pause menu is open. The mod
+    // yields to vanilla here (previously this returned ShowRadar, contradicting
+    // AlwaysOff), and hides again once the pause menu closes.
+    auto pauseSnap = MakeCalmSnapshot(2000);
+    pauseSnap.pauseMenuActive = true;
+    assert(ctrl.Evaluate(pauseSnap, cfg).action == RadarDecisionAction::NoOpYield);
+    assert(ctrl.DidModHideRadar());
+
+    // Closing the pause menu keeps the radar hidden.
+    assert(ctrl.Evaluate(MakeCalmSnapshot(3000), cfg).action == RadarDecisionAction::HideRadar);
+}
+
 void TestHorseWhistleAndAnimalKill()
 {
     ModConfig cfg;
@@ -350,6 +373,31 @@ void TestHorseWhistleAndAnimalKill()
         {101, true, true, 120.0f},
         {102, true, false, 8.0f},
         {103, true, false, 45.0f}
+    }, cfg.animalKillNearbyRadiusM));
+
+    // Corpse streaming: a known dead animal (102) that drops out of the sample list and
+    // streams back in must NOT count as a new kill.
+    assert(!tracker.Update({
+        {101, true, true, 120.0f},
+        {103, false, false, 45.0f}
+    }, cfg.animalKillNearbyRadiusM));
+    assert(!tracker.Update({
+        {101, true, true, 120.0f},
+        {102, true, true, 8.0f},
+        {103, false, false, 45.0f}
+    }, cfg.animalKillNearbyRadiusM));
+
+    // Handle recycling: handle 100 (killed long ago) reappears alive, then dies
+    // nearby -> that fresh death MUST trigger.
+    assert(!tracker.Update({
+        {100, false, false, 5.0f},
+        {101, true, true, 120.0f},
+        {103, false, false, 45.0f}
+    }, cfg.animalKillNearbyRadiusM));
+    assert(tracker.Update({
+        {100, true, true, 5.0f},
+        {101, true, true, 120.0f},
+        {103, false, false, 45.0f}
     }, cfg.animalKillNearbyRadiusM));
 
     // Passive 1-HP core decay must NOT trigger HealthDamage, while real damage MUST trigger it.
@@ -775,6 +823,30 @@ void TestRouteJunctionsAndMissionFollow()
 
     followBase.timestampMs = 10000;
     assert(followCtrl.Evaluate(followBase, cfg).action == RadarDecisionAction::HideRadar);
+
+    // 5. Simultaneous RouteStart + MissionObjective must preserve MissionObjective and its longer duration.
+    cfg.missionObjectiveDurationMs = 7000;
+    DynamicMinimapController objRouteCtrl(ModMode::Dynamic);
+    assert(objRouteCtrl.Evaluate(MakeCalmSnapshot(1000), cfg).action == RadarDecisionAction::HideRadar);
+
+    auto objAndRouteSnap = MakeCalmSnapshot(2000);
+    objAndRouteSnap.gpsRouteActive = true;
+    objAndRouteSnap.routeRemainingM = 200.0f;
+    objAndRouteSnap.missionObjectiveHash = Joaat("OBJ_NEW_STAGE");
+    eval = objRouteCtrl.Evaluate(objAndRouteSnap, cfg);
+    assert(eval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(eval.reason, "MissionObjective") == 0);
+
+    auto afterFlash = MakeCalmSnapshot(8999);
+    afterFlash.gpsRouteActive = true;
+    afterFlash.routeRemainingM = 180.0f;
+    afterFlash.missionObjectiveHash = Joaat("OBJ_NEW_STAGE");
+    eval = objRouteCtrl.Evaluate(afterFlash, cfg);
+    assert(eval.action == RadarDecisionAction::ShowRadar);
+    assert(std::strcmp(eval.reason, "Linger") == 0);
+
+    afterFlash.timestampMs = 9000;
+    assert(objRouteCtrl.Evaluate(afterFlash, cfg).action == RadarDecisionAction::HideRadar);
 }
 
 void TestIniParser()
@@ -846,6 +918,26 @@ void TestIniParser()
     assert(cfg.reloadConfigKey == 0x7A); // F11
     assert(ParseVirtualKey("None", 0x78) == 0);
     assert(ParseVirtualKey("VK_F10", 0) == 0x79);
+    // Degenerate F-key values must not crash and fall back gracefully.
+    assert(ParseVirtualKey("f", 0x78) == 0x46); // single letter -> VK 'F'
+    assert(ParseVirtualKey("f99999999999", 0x78) == 0x78); // stoi overflow -> fallback
+    assert(ParseVirtualKey("f0", 0x78) == 0x78); // F0 is out of range -> fallback
+    assert(ParseVirtualKey("-0", 0x78) == 0x78); // negative value -> fallback
+
+    // Non-finite floats fall back and leading-zero ints parse as base-10.
+    std::istringstream edgeIni(
+        "[General]\n"
+        "LingerDurationMs = 05000\n"
+        "[Triggers]\n"
+        "EnemyDetectionRadiusM = inf\n"
+        "[CoreSync]\n"
+        "CoreDropThreshold = 08\n"
+        "LowStaminaRatio = NaN\n");
+    const ModConfig edgeCfg = LoadConfigFromStream(edgeIni);
+    assert(edgeCfg.lingerDurationMs == 5000);
+    assert(edgeCfg.coreDropThreshold == 8);
+    assert(edgeCfg.enemyDetectionRadiusM == ModConfig{}.enemyDetectionRadiusM);
+    assert(edgeCfg.lowStaminaRatio == ModConfig{}.lowStaminaRatio);
 }
 } // namespace
 
@@ -860,6 +952,7 @@ int main()
     TestNearbyEnemiesAndRandomEncounters();
     TestMissionRouteAndObjective();
     TestRouteJunctionsAndMissionFollow();
+    TestAlwaysOffIgnoresPauseMenu();
     TestIniParser();
 
     std::cout << "All DynamicMinimap unit tests passed!" << std::endl;

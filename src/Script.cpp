@@ -6,6 +6,7 @@
 #include "Natives.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -20,6 +21,7 @@ namespace
 {
 using WorldGetAllEntitiesFn = int(*)(int* arr, int arrSize);
 
+std::atomic<HMODULE> g_moduleHandle{nullptr};
 std::filesystem::path g_moduleDir;
 std::atomic<bool> g_toggleModeRequested{false};
 std::atomic<bool> g_reloadConfigRequested{false};
@@ -187,7 +189,7 @@ void ScanWorldPeds(
     const float maxNearbyRadius = std::max(config.enemyDetectionRadiusM, config.randomEncounterRadiusM);
 
     constexpr int kMaxPeds = 256;
-    std::vector<int> pedPool(kMaxPeds, 0);
+    std::array<int, kMaxPeds> pedPool{};
     const int count = (worldGetAllPedsFn != nullptr) ? worldGetAllPedsFn(pedPool.data(), kMaxPeds) : 0;
     if (count <= 0)
     {
@@ -322,7 +324,7 @@ void ScanWorldPeds(
     if (config.showOnRandomEncounters && !inMission && !state.cachedRandomEncounter && worldGetAllVehiclesFn != nullptr)
     {
         constexpr int kMaxVehicles = 128;
-        std::vector<int> vehPool(kMaxVehicles, 0);
+        std::array<int, kMaxVehicles> vehPool{};
         const int vehCount = worldGetAllVehiclesFn(vehPool.data(), kMaxVehicles);
         for (int i = 0; i < vehCount && i < kMaxVehicles; ++i)
         {
@@ -519,10 +521,15 @@ GameSnapshot CaptureSnapshot(
 
             const ScrVector3 pos = RdrNatives::ENTITY::GetEntityCoords(moveEntity, true, true);
             const ScrVector3 fwd = RdrNatives::ENTITY::GetEntityForwardVector(moveEntity);
+            // Keep clamp bounds ordered: with a small configured lookahead the
+            // 18 m floor would otherwise exceed the 1.35x ceiling (UB).
+            const float baseLookahead = config.routeJunctionLookaheadM;
+            const float minLookahead = std::min(18.0f, baseLookahead);
+            const float maxLookahead = std::max(minLookahead, baseLookahead * 1.35f);
             const float lookaheadM = std::clamp(
-                config.routeJunctionLookaheadM * (snap.movementSpeedMps / 7.0f),
-                18.0f,
-                config.routeJunctionLookaheadM * 1.35f);
+                baseLookahead * (snap.movementSpeedMps / 7.0f),
+                minLookahead,
+                maxLookahead);
             const float lookX = pos.x + fwd.x * lookaheadM;
             const float lookY = pos.y + fwd.y * lookaheadM;
             const float lookZ = pos.z + fwd.z * lookaheadM;
@@ -591,16 +598,35 @@ GameSnapshot CaptureSnapshot(
 
     return snap;
 }
+std::filesystem::path ResolveModuleDir(HMODULE module)
+{
+    if (module == nullptr)
+    {
+        return {};
+    }
+
+    std::wstring buffer(MAX_PATH, L'\0');
+    while (buffer.size() <= 32768)
+    {
+        const DWORD len = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (len == 0)
+        {
+            return {};
+        }
+        if (len < buffer.size())
+        {
+            buffer.resize(len);
+            return std::filesystem::path(buffer).parent_path();
+        }
+        buffer.resize(buffer.size() * 2, L'\0');
+    }
+    return {};
+}
 } // namespace
 
 void SetModModuleHandle(HMODULE module) noexcept
 {
-    wchar_t buffer[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(module, buffer, MAX_PATH);
-    if (len > 0 && len < MAX_PATH)
-    {
-        g_moduleDir = std::filesystem::path(buffer).parent_path();
-    }
+    g_moduleHandle.store(module, std::memory_order_relaxed);
 }
 
 void OnKeyboardMessage(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExtended*/, BOOL /*isWithAlt*/, BOOL wasDownBefore, BOOL isUpNow)
@@ -611,7 +637,14 @@ void OnKeyboardMessage(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*is
     }
 
     const uint32_t toggleVk = g_toggleVk.load(std::memory_order_relaxed);
-    const uint32_t reloadVk = g_reloadConfigRequested.load(std::memory_order_relaxed) ? 0u : g_reloadVk.load(std::memory_order_relaxed);
+    uint32_t reloadVk = g_reloadVk.load(std::memory_order_relaxed);
+
+    // Decouple the hotkeys: if both are bound to the same VK, only the mode
+    // toggle fires, and a pending reload request suppresses re-arming.
+    if (reloadVk == toggleVk || g_reloadConfigRequested.load(std::memory_order_relaxed))
+    {
+        reloadVk = 0u;
+    }
 
     if (toggleVk != 0 && key == toggleVk)
     {
@@ -625,6 +658,7 @@ void OnKeyboardMessage(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*is
 
 void ScriptMain()
 {
+    g_moduleDir = ResolveModuleDir(g_moduleHandle.load(std::memory_order_relaxed));
     const std::filesystem::path configPath = g_moduleDir / "DynamicMinimap.ini";
     ModConfig config = LoadConfigFromFile(configPath);
     g_toggleVk.store(config.toggleModeKey, std::memory_order_relaxed);
@@ -725,11 +759,14 @@ void ScriptMain()
         else if (eval.action == RadarDecisionAction::HideRadar)
         {
             const bool wasDifferentState = (appliedState != AppliedRadarState::Hidden);
-            const bool shouldVerifyHidden =
-                wasDifferentState ||
-                (snapshot.timestampMs - lastHiddenVerifyMs >= 1000 && !RdrNatives::MAP::IsRadarHidden());
+            bool shouldHide = wasDifferentState;
+            if (!shouldHide && (snapshot.timestampMs - lastHiddenVerifyMs >= 1000))
+            {
+                lastHiddenVerifyMs = snapshot.timestampMs;
+                shouldHide = !RdrNatives::MAP::IsRadarHidden();
+            }
 
-            if (shouldVerifyHidden)
+            if (shouldHide)
             {
                 RdrNatives::MAP::DisplayRadar(false);
                 appliedState = AppliedRadarState::Hidden;
@@ -751,18 +788,17 @@ void ScriptMain()
             appliedState = AppliedRadarState::Unknown;
         }
 
-        if (config.combatRadarZoom > 0)
+        // Checked unconditionally so a config reload that sets CombatRadarZoom
+        // back to 0 also resets a previously applied zoom.
+        if (eval.inCombatContext && eval.action == RadarDecisionAction::ShowRadar && config.combatRadarZoom > 0)
         {
-            if (eval.inCombatContext && eval.action == RadarDecisionAction::ShowRadar)
-            {
-                RdrNatives::MAP::SetRadarZoom(config.combatRadarZoom);
-                combatZoomApplied = true;
-            }
-            else if (combatZoomApplied)
-            {
-                RdrNatives::MAP::SetRadarZoom(0);
-                combatZoomApplied = false;
-            }
+            RdrNatives::MAP::SetRadarZoom(config.combatRadarZoom);
+            combatZoomApplied = true;
+        }
+        else if (combatZoomApplied)
+        {
+            RdrNatives::MAP::SetRadarZoom(0);
+            combatZoomApplied = false;
         }
 
         WAIT(0);

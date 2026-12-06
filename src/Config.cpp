@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -70,7 +71,7 @@ int ParseInt(const std::string& raw, int fallback, int minVal, int maxVal)
         {
             return fallback;
         }
-        const int val = std::stoi(trimmed, &idx, 0);
+        const int val = std::stoi(trimmed, &idx, 10);
         if (idx != trimmed.size())
         {
             return fallback;
@@ -93,7 +94,7 @@ uint64_t ParseUint64(const std::string& raw, uint64_t fallback, uint64_t minVal,
         {
             return fallback;
         }
-        const unsigned long long val = std::stoull(trimmed, &idx, 0);
+        const unsigned long long val = std::stoull(trimmed, &idx, 10);
         if (idx != trimmed.size())
         {
             return fallback;
@@ -117,7 +118,7 @@ float ParseFloat(const std::string& raw, float fallback, float minVal, float max
             return fallback;
         }
         const float val = std::stof(trimmed, &idx);
-        if (idx != trimmed.size())
+        if (idx != trimmed.size() || !std::isfinite(val))
         {
             return fallback;
         }
@@ -192,8 +193,19 @@ uint32_t ParseVirtualKey(const std::string& value, uint32_t fallback)
         }
         if (allDigits)
         {
-            const int fn = std::stoi(key.substr(1));
-            if (fn >= 1 && fn <= 24)
+            // std::stoi throws on an empty remainder (e.g. "f") or out-of-range
+            // values (e.g. "f99999999999"); fall through to the other parsers.
+            int fn = 0;
+            bool parsed = true;
+            try
+            {
+                fn = std::stoi(key.substr(1));
+            }
+            catch (...)
+            {
+                parsed = false;
+            }
+            if (parsed && fn >= 1 && fn <= 24)
             {
                 return static_cast<uint32_t>(0x70 + (fn - 1));
             }
@@ -221,6 +233,11 @@ uint32_t ParseVirtualKey(const std::string& value, uint32_t fallback)
     if (key == "pagedown" || key == "pgdn") return 0x22;
     if (key == "pause") return 0x13;
     if (key == "scrolllock") return 0x91;
+
+    if (key[0] == '-')
+    {
+        return fallback;
+    }
 
     try
     {

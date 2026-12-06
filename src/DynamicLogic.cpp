@@ -176,11 +176,6 @@ void AnimalKillTracker::Reset() noexcept
 
 bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float nearbyRadiusM) noexcept
 {
-    std::unordered_set<int> currentAlive;
-    std::unordered_set<int> currentDead;
-    currentAlive.reserve(samples.size());
-    currentDead.reserve(samples.size());
-
     if (!initialized_)
     {
         for (const AnimalSample& sample : samples)
@@ -191,20 +186,25 @@ bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float n
             }
             if (sample.isDead)
             {
-                currentDead.insert(sample.handle);
+                knownDead_.insert(sample.handle);
             }
             else
             {
-                currentAlive.insert(sample.handle);
+                knownAlive_.insert(sample.handle);
             }
         }
-        knownDead_ = std::move(currentDead);
-        knownAlive_ = std::move(currentAlive);
         initialized_ = true;
         return false;
     }
 
     bool detectedNewKill = false;
+    std::unordered_set<int> observedAlive;
+    observedAlive.reserve(samples.size());
+
+    // knownDead_ accumulates across ticks instead of being replaced, so a corpse
+    // that streams out of range and back in does not look like a new kill. The
+    // entry is cleared again as soon as the handle is observed alive, which keeps
+    // handle recycling (a reused handle dying later) detectable.
     for (const AnimalSample& sample : samples)
     {
         if (sample.handle == 0)
@@ -214,7 +214,6 @@ bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float n
 
         if (sample.isDead)
         {
-            currentDead.insert(sample.handle);
             if (!knownDead_.contains(sample.handle))
             {
                 const bool wasAliveRecently = knownAlive_.contains(sample.handle);
@@ -224,15 +223,29 @@ bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float n
                     detectedNewKill = true;
                 }
             }
+            knownDead_.insert(sample.handle);
         }
         else
         {
-            currentAlive.insert(sample.handle);
+            observedAlive.insert(sample.handle);
+            knownDead_.erase(sample.handle);
         }
     }
 
-    knownDead_ = std::move(currentDead);
-    knownAlive_ = std::move(currentAlive);
+    knownAlive_ = std::move(observedAlive);
+    if (knownDead_.size() > 1024)
+    {
+        std::unordered_set<int> prunedDead;
+        prunedDead.reserve(samples.size());
+        for (const AnimalSample& sample : samples)
+        {
+            if (sample.handle != 0 && sample.isDead)
+            {
+                prunedDead.insert(sample.handle);
+            }
+        }
+        knownDead_ = std::move(prunedDead);
+    }
     return detectedNewKill;
 }
 
@@ -345,6 +358,12 @@ bool DynamicMinimapController::HasActiveContinuousTrigger(
         outReason = "NearbyEnemy";
         return true;
     }
+    if (config.showInDeadEye && snapshot.inDeadEye)
+    {
+        outCombatContext = true;
+        outReason = "DeadEye";
+        return true;
+    }
     if (config.showOnRandomEncounters && !snapshot.inMission && snapshot.randomEncounterDetected)
     {
         outReason = "RandomEncounter";
@@ -368,12 +387,6 @@ bool DynamicMinimapController::HasActiveContinuousTrigger(
     if (config.showWhenWeaponDrawn && HasDrawnCombatWeapon(snapshot, config))
     {
         outReason = "WeaponDrawn";
-        return true;
-    }
-    if (config.showInDeadEye && snapshot.inDeadEye)
-    {
-        outCombatContext = true;
-        outReason = "DeadEye";
         return true;
     }
     if (config.showInEagleEye && snapshot.inEagleEye)
@@ -493,12 +506,20 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
 
     const char* reason = nullptr;
 
+    if (config.showOnMissionObjective &&
+        snapshot.missionObjectiveHash != 0 &&
+        snapshot.missionObjectiveHash != prevObjectiveHash_)
+    {
+        reason = "MissionObjective";
+    }
+    prevObjectiveHash_ = snapshot.missionObjectiveHash;
+
     const int healthDrop = prevHealth_ - snapshot.health;
     const int coreDrop = (prevHealthCore_ >= 0 && snapshot.healthCore >= 0)
                              ? std::max(0, prevHealthCore_ - snapshot.healthCore)
                              : 0;
     if (config.showOnHealthDamage && healthDrop > 0 &&
-        (healthDrop >= 5 || healthDrop > coreDrop))
+        (healthDrop >= 5 || healthDrop > coreDrop) && !reason)
     {
         reason = "HealthDamage";
     }
@@ -569,15 +590,6 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
         wasFarFromRouteDest_ = false;
     }
 
-    if (config.showOnMissionObjective &&
-        snapshot.missionObjectiveHash != 0 &&
-        snapshot.missionObjectiveHash != prevObjectiveHash_ &&
-        !reason)
-    {
-        reason = "MissionObjective";
-    }
-    prevObjectiveHash_ = snapshot.missionObjectiveHash;
-
     return reason;
 }
 
@@ -601,7 +613,9 @@ RadarEvaluation DynamicMinimapController::Evaluate(const GameSnapshot& snapshot,
             ResetBaselines();
         }
 
-        if (snapshot.pauseMenuActive && modHidRadar_)
+        // Only Dynamic mode restores the radar in the pause menu; AlwaysOff
+        // must keep it hidden even while the pause menu is open.
+        if (mode_ == ModMode::Dynamic && snapshot.pauseMenuActive && modHidRadar_)
         {
             modHidRadar_ = false;
             result.action = RadarDecisionAction::ShowRadar;
@@ -653,12 +667,6 @@ RadarEvaluation DynamicMinimapController::Evaluate(const GameSnapshot& snapshot,
                 ? config.horseWhistleDurationMs
                 : config.lingerDurationMs;
         ForceRevealFor(snapshot.timestampMs, duration);
-    }
-    if (config.showOnHorseWhistle && snapshot.horseWhistlePressed)
-    {
-        const uint64_t whistleDuration =
-            (config.horseWhistleDurationMs > 0) ? config.horseWhistleDurationMs : config.lingerDurationMs;
-        ForceRevealFor(snapshot.timestampMs, whistleDuration);
     }
     if (edgeReason != nullptr)
     {

@@ -60,6 +60,9 @@ struct GameSnapshot
     float mountStaminaRatio = 1.0f;
 
     bool waypointActive = false;
+    bool hasWaypointCoords = false;
+    float waypointX = 0.0f;
+    float waypointY = 0.0f;
     bool gpsRouteActive = false;
     bool routeJunctionAhead = false;
     float routeRemainingM = -1.0f;
@@ -145,7 +148,7 @@ class AnimalKillTracker
 {
 public:
     void Reset() noexcept;
-    bool Update(const std::vector<AnimalSample>& samples, float nearbyRadiusM) noexcept;
+    bool Update(const std::vector<AnimalSample>& samples, float nearbyRadiusM);
 
 private:
     bool initialized_ = false;
@@ -187,6 +190,9 @@ private:
     std::array<int, 2> mountCoreAnchors_{100, 100};
     bool wasMountedOrInVehicle_ = false;
     bool wasWaypointActive_ = false;
+    bool hasPrevWaypointCoords_ = false;
+    float prevWaypointX_ = 0.0f;
+    float prevWaypointY_ = 0.0f;
     bool wasGpsRouteActive_ = false;
     bool wasFarFromRouteDest_ = false;
     uint32_t prevObjectiveHash_ = 0;

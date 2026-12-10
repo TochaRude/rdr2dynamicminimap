@@ -135,4 +135,9 @@ namespace UILOG
 {
 inline const char* GetCachedObjective() { return Invoke<const char*>(0x15A4461BEB788096ULL); }
 } // namespace UILOG
+
+namespace UIAPPS
+{
+inline bool IsUiappRunningByHash(Hash appNameHash) { return Invoke<bool>(0x4E511D093A86AD49ULL, appNameHash); }
+} // namespace UIAPPS
 } // namespace RdrNatives

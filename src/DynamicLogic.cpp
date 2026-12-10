@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace
 {
@@ -174,7 +175,7 @@ void AnimalKillTracker::Reset() noexcept
     knownAlive_.clear();
 }
 
-bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float nearbyRadiusM) noexcept
+bool AnimalKillTracker::Update(const std::vector<AnimalSample>& samples, float nearbyRadiusM)
 {
     if (!initialized_)
     {
@@ -275,7 +276,8 @@ ModMode DynamicMinimapController::CycleMode() noexcept
 
 void DynamicMinimapController::ForceRevealFor(uint64_t nowMs, uint64_t durationMs) noexcept
 {
-    const uint64_t target = nowMs + durationMs;
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t target = (durationMs > kMaxU64 - nowMs) ? kMaxU64 : (nowMs + durationMs);
     holdVisibleUntilMs_ = std::max(holdVisibleUntilMs_, target);
 }
 
@@ -285,6 +287,9 @@ void DynamicMinimapController::ResetBaselines() noexcept
     wasOnMount_ = false;
     wasMountedOrInVehicle_ = false;
     wasWaypointActive_ = false;
+    hasPrevWaypointCoords_ = false;
+    prevWaypointX_ = 0.0f;
+    prevWaypointY_ = 0.0f;
     wasGpsRouteActive_ = false;
     wasFarFromRouteDest_ = false;
     prevObjectiveHash_ = 0;
@@ -497,6 +502,9 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
         mountCoreAnchors_ = {snapshot.mountHealthCore, snapshot.mountStaminaCore};
         wasMountedOrInVehicle_ = mountedOrInVehicle;
         wasWaypointActive_ = snapshot.waypointActive;
+        hasPrevWaypointCoords_ = snapshot.waypointActive && snapshot.hasWaypointCoords;
+        prevWaypointX_ = snapshot.waypointX;
+        prevWaypointY_ = snapshot.waypointY;
         wasGpsRouteActive_ = snapshot.gpsRouteActive;
         const bool routeActiveInit = snapshot.waypointActive || snapshot.gpsRouteActive;
         wasFarFromRouteDest_ = routeActiveInit && (snapshot.routeRemainingM > 80.0f);
@@ -514,7 +522,7 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
     }
     prevObjectiveHash_ = snapshot.missionObjectiveHash;
 
-    const int healthDrop = prevHealth_ - snapshot.health;
+    const int healthDrop = (prevHealth_ >= 0 && snapshot.health >= 0) ? (prevHealth_ - snapshot.health) : 0;
     const int coreDrop = (prevHealthCore_ >= 0 && snapshot.healthCore >= 0)
                              ? std::max(0, prevHealthCore_ - snapshot.healthCore)
                              : 0;
@@ -523,8 +531,14 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
     {
         reason = "HealthDamage";
     }
-    prevHealth_ = snapshot.health;
-    prevHealthCore_ = snapshot.healthCore;
+    if (snapshot.health >= 0)
+    {
+        prevHealth_ = snapshot.health;
+    }
+    if (snapshot.healthCore >= 0)
+    {
+        prevHealthCore_ = snapshot.healthCore;
+    }
 
     if (config.showOnCoreDrop)
     {
@@ -561,12 +575,36 @@ const char* DynamicMinimapController::UpdateAndCheckEdgeTriggers(
     }
     wasMountedOrInVehicle_ = mountedOrInVehicle;
 
+    bool waypointMoved = false;
+    if (snapshot.waypointActive && wasWaypointActive_ &&
+        snapshot.hasWaypointCoords && hasPrevWaypointCoords_)
+    {
+        const float wdx = snapshot.waypointX - prevWaypointX_;
+        const float wdy = snapshot.waypointY - prevWaypointY_;
+        waypointMoved = (wdx * wdx + wdy * wdy) > 4.0f;
+    }
     if ((config.showBrieflyOnWaypointSet || config.showOnRouteJunctions) &&
-        snapshot.waypointActive && !wasWaypointActive_ && !reason)
+        snapshot.waypointActive && (!wasWaypointActive_ || waypointMoved) && !reason)
     {
         reason = "WaypointSet";
     }
     wasWaypointActive_ = snapshot.waypointActive;
+    if (snapshot.waypointActive && snapshot.hasWaypointCoords)
+    {
+        hasPrevWaypointCoords_ = true;
+        prevWaypointX_ = snapshot.waypointX;
+        prevWaypointY_ = snapshot.waypointY;
+    }
+    else
+    {
+        hasPrevWaypointCoords_ = false;
+        prevWaypointX_ = 0.0f;
+        prevWaypointY_ = 0.0f;
+    }
+    if (waypointMoved)
+    {
+        wasFarFromRouteDest_ = false;
+    }
 
     if (config.showOnRouteJunctions && snapshot.gpsRouteActive && !wasGpsRouteActive_ && !reason)
     {

@@ -129,12 +129,12 @@ struct WorldScanState
     bool cachedNearbyEnemy = false;
     bool cachedRandomEncounter = false;
     bool cachedRouteJunction = false;
+    bool loggedPedPoolCap = false;
     ThreatDebugInfo cachedEnemyDebug;
     ThreatDebugInfo cachedEncounterDebug;
 
-    void Reset() noexcept
+    void ClearCachedDetections() noexcept
     {
-        animalTracker.Reset();
         lastScanMs = 0;
         lastJunctionScanMs = 0;
         cachedNearbyEnemy = false;
@@ -142,6 +142,13 @@ struct WorldScanState
         cachedRouteJunction = false;
         cachedEnemyDebug = ThreatDebugInfo{};
         cachedEncounterDebug = ThreatDebugInfo{};
+    }
+
+    void Reset() noexcept
+    {
+        animalTracker.Reset();
+        ClearCachedDetections();
+        loggedPedPoolCap = false;
     }
 };
 
@@ -191,6 +198,11 @@ void ScanWorldPeds(
     constexpr int kMaxPeds = 256;
     std::array<int, kMaxPeds> pedPool{};
     const int count = (worldGetAllPedsFn != nullptr) ? worldGetAllPedsFn(pedPool.data(), kMaxPeds) : 0;
+    if (count >= kMaxPeds && !state.loggedPedPoolCap)
+    {
+        state.loggedPedPoolCap = true;
+        LogMessage(config, "Warning: worldGetAllPeds hit kMaxPeds (256); some distant peds may be omitted.");
+    }
     if (count <= 0)
     {
         if (needAnimalScan)
@@ -405,7 +417,9 @@ GameSnapshot CaptureSnapshot(
 
     snap.playerDead = RdrNatives::ENTITY::IsEntityDead(ped);
     snap.playerControlOn = RdrNatives::PLAYER::IsPlayerControlOn(player);
-    snap.pauseMenuActive = RdrNatives::HUD::IsPauseMenuActive();
+    snap.pauseMenuActive =
+        RdrNatives::HUD::IsPauseMenuActive() ||
+        RdrNatives::UIAPPS::IsUiappRunningByHash(Joaat("MAP"));
     snap.gameplayCamRendering = RdrNatives::CAM::IsGameplayCamRendering();
     snap.cinematicCamRendering = RdrNatives::CAM::IsCinematicCamRendering();
     snap.screenFadedOut = RdrNatives::CAM::IsScreenFadedOut();
@@ -419,6 +433,7 @@ GameSnapshot CaptureSnapshot(
     if (snap.pauseMenuActive || snap.cinematicCamRendering ||
         !snap.gameplayCamRendering || !snap.playerControlOn)
     {
+        scanState.ClearCachedDetections();
         return snap;
     }
 
@@ -477,8 +492,28 @@ GameSnapshot CaptureSnapshot(
             }
         }
     }
+    else if (snap.isInVehicle)
+    {
+        const Vehicle veh = RdrNatives::PED::GetVehiclePedIsIn(ped, false);
+        if (veh != 0 && RdrNatives::ENTITY::DoesEntityExist(veh))
+        {
+            const float vehSpeed = RdrNatives::ENTITY::GetEntitySpeed(veh);
+            if (vehSpeed > snap.movementSpeedMps)
+            {
+                snap.movementSpeedMps = vehSpeed;
+            }
+        }
+    }
 
     snap.waypointActive = RdrNatives::MAP::IsWaypointActive();
+    ScrVector3 wpCoords{};
+    if (snap.waypointActive)
+    {
+        wpCoords = RdrNatives::MAP::GetWaypointCoords();
+        snap.hasWaypointCoords = true;
+        snap.waypointX = wpCoords.x;
+        snap.waypointY = wpCoords.y;
+    }
     const bool gpsRouteFound = RdrNatives::PATHFIND::GetGpsBlipRouteFound();
     const int gpsRouteLength = gpsRouteFound ? RdrNatives::PATHFIND::GetGpsBlipRouteLength() : 0;
     snap.gpsRouteActive = gpsRouteFound && (gpsRouteLength > 0);
@@ -489,7 +524,6 @@ GameSnapshot CaptureSnapshot(
     else if (snap.waypointActive)
     {
         const ScrVector3 playerCoords = RdrNatives::ENTITY::GetEntityCoords(ped, true, true);
-        const ScrVector3 wpCoords = RdrNatives::MAP::GetWaypointCoords();
         const float dx = playerCoords.x - wpCoords.x;
         const float dy = playerCoords.y - wpCoords.y;
         snap.routeRemainingM = std::sqrt(dx * dx + dy * dy);
@@ -683,8 +717,9 @@ void ScriptMain()
     };
 
     AppliedRadarState appliedState = AppliedRadarState::Unknown;
+    uint64_t lastShownVerifyMs = 0;
     uint64_t lastHiddenVerifyMs = 0;
-    bool combatZoomApplied = false;
+    int lastAppliedCombatZoom = 0;
     const char* lastLoggedReason = "";
     uint64_t lastTriggerLogMs = 0;
 
@@ -740,19 +775,31 @@ void ScriptMain()
             {
                 RdrNatives::MAP::DisplayRadar(true);
                 appliedState = AppliedRadarState::Shown;
+                lastShownVerifyMs = snapshot.timestampMs;
                 LogMessage(config, std::string("State -> Shown (") + eval.reason + ") | " + FormatSnapshotSummary(snapshot) + buildDebugSuffix());
                 lastLoggedReason = eval.reason;
                 lastTriggerLogMs = snapshot.timestampMs;
             }
-            else if (config.enableLogging && std::strcmp(eval.reason, "Linger") != 0)
+            else
             {
-                const bool reasonChanged = std::strcmp(lastLoggedReason, eval.reason) != 0;
-                const bool periodicDue = (snapshot.timestampMs - lastTriggerLogMs >= 3000);
-                if (reasonChanged || periodicDue)
+                if (snapshot.timestampMs - lastShownVerifyMs >= 250)
                 {
-                    LogMessage(config, std::string("Active trigger: ") + eval.reason + " | " + FormatSnapshotSummary(snapshot) + buildDebugSuffix());
-                    lastLoggedReason = eval.reason;
-                    lastTriggerLogMs = snapshot.timestampMs;
+                    lastShownVerifyMs = snapshot.timestampMs;
+                    if (RdrNatives::MAP::IsRadarHidden())
+                    {
+                        RdrNatives::MAP::DisplayRadar(true);
+                    }
+                }
+                if (config.enableLogging && std::strcmp(eval.reason, "Linger") != 0)
+                {
+                    const bool reasonChanged = std::strcmp(lastLoggedReason, eval.reason) != 0;
+                    const bool periodicDue = (snapshot.timestampMs - lastTriggerLogMs >= 3000);
+                    if (reasonChanged || periodicDue)
+                    {
+                        LogMessage(config, std::string("Active trigger: ") + eval.reason + " | " + FormatSnapshotSummary(snapshot) + buildDebugSuffix());
+                        lastLoggedReason = eval.reason;
+                        lastTriggerLogMs = snapshot.timestampMs;
+                    }
                 }
             }
         }
@@ -790,15 +837,14 @@ void ScriptMain()
 
         // Checked unconditionally so a config reload that sets CombatRadarZoom
         // back to 0 also resets a previously applied zoom.
-        if (eval.inCombatContext && eval.action == RadarDecisionAction::ShowRadar && config.combatRadarZoom > 0)
+        const int desiredCombatZoom =
+            (eval.inCombatContext && eval.action == RadarDecisionAction::ShowRadar && config.combatRadarZoom > 0)
+                ? config.combatRadarZoom
+                : 0;
+        if (desiredCombatZoom != lastAppliedCombatZoom)
         {
-            RdrNatives::MAP::SetRadarZoom(config.combatRadarZoom);
-            combatZoomApplied = true;
-        }
-        else if (combatZoomApplied)
-        {
-            RdrNatives::MAP::SetRadarZoom(0);
-            combatZoomApplied = false;
+            RdrNatives::MAP::SetRadarZoom(desiredCombatZoom);
+            lastAppliedCombatZoom = desiredCombatZoom;
         }
 
         WAIT(0);

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -109,25 +110,20 @@ uint64_t ParseUint64(const std::string& raw, uint64_t fallback, uint64_t minVal,
 
 float ParseFloat(const std::string& raw, float fallback, float minVal, float maxVal)
 {
-    try
-    {
-        size_t idx = 0;
-        const std::string trimmed = Trim(raw);
-        if (trimmed.empty())
-        {
-            return fallback;
-        }
-        const float val = std::stof(trimmed, &idx);
-        if (idx != trimmed.size() || !std::isfinite(val))
-        {
-            return fallback;
-        }
-        return std::clamp(val, minVal, maxVal);
-    }
-    catch (...)
+    const std::string trimmed = Trim(raw);
+    if (trimmed.empty())
     {
         return fallback;
     }
+    std::istringstream iss(trimmed);
+    iss.imbue(std::locale::classic());
+    float val = 0.0f;
+    char trailing = '\0';
+    if (!(iss >> val) || (iss >> trailing) || !std::isfinite(val))
+    {
+        return fallback;
+    }
+    return std::clamp(val, minVal, maxVal);
 }
 
 ModMode ParseMode(const std::string& raw, ModMode fallback)
